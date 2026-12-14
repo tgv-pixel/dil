@@ -1,6 +1,10 @@
-telethon==1.34.0
-Flask==2.3.3
-Flask-CORS==4.0.0
-gunicorn==21.2.0
-requests==2.31.0
-nest-asyncio==1.5.8
+# Web framework
+Flask==3.0.3
+flask-cors==4.0.1
+gunicorn==22.0.0
+
+# Telegram client
+Telethon==1.36.0
+
+# HTTP (used by send_telegram)
+requests==2.32.3
