@@ -1,21 +1,16 @@
 #!/usr/bin/env python3
 """
-Telegram Auto-Add Server - STABLE VERSION v2
+Telegram Auto-Add Server - STABLE VERSION v3
 Each server uses its own unique API credentials
 
-v2 changes:
-  - TARGET_GROUP = 'abe_armygrou'
-  - PeerFloodError handling -> 24h account pause
-  - Per-account daily invite cap
-  - Persistent global attempted-user set (survives restarts)
-  - Target filtering (skip already-in-group, skip privacy-restricted)
-  - Account warm-up for newly added accounts
-  - Per-source attribution
-  - Cached target group entity per client
-  - Workers auto-resume on process boot
-  - Atomic JSON writes
-  - One-time migration of old 'Abe_armygroup' settings
-  - Explicit Telethon 1.36.0 account imports
+v3 changes (over v2):
+  - Warm-up no longer blocks worker startup (worker sleeps internally instead)
+  - Explicit invite-error handling with clear logging + account pause
+  - Membership verification before inviting (auto-join if not member)
+  - /api/debug/workers endpoint
+  - /api/diagnose endpoint
+  - /api/start-all endpoint (kickstart workers from browser)
+  - All v2 features retained
 """
 
 from flask import Flask, send_file, jsonify, request
@@ -71,9 +66,9 @@ BOT_TOKEN = '7930542124:AAFg5O4KUu7QFORVkxzowtG0nHAiX0yXXBY'
 REPORT_CHAT_ID = '-1002452548749'
 
 # ============================================
-# TARGET GROUP (updated)
+# TARGET GROUP
 # ============================================
-TARGET_GROUP = 'abe_armygrou'   # was 'Abe_armygroup'
+TARGET_GROUP = 'abe_armygrou'
 
 CFG = SERVERS.get(SERVER_NUMBER, SERVERS[1])
 SERVER_NAME = CFG['name']
@@ -277,6 +272,8 @@ def account_daily_count(acc_key):
 
 def account_is_warmed_up(acc):
     """New accounts wait NEW_ACCOUNT_WARMUP_HOURS before inviting."""
+    if NEW_ACCOUNT_WARMUP_HOURS <= 0:
+        return True
     created = acc.get('created_at')
     if not created:
         return True
@@ -290,12 +287,6 @@ def account_is_warmed_up(acc):
 # TARGET FILTERING
 # ============================================
 def filter_candidates(candidates, target_member_ids, acc_key):
-    """
-    Remove candidates that are:
-      - already in target group
-      - previously failed with privacy restriction
-      - already attempted (global persistent set, recent within 7 days)
-    """
     cutoff = time.time() - 7 * 24 * 3600
     out = []
     for uid in candidates:
@@ -345,15 +336,18 @@ def auto_add_worker(account):
         try:
             settings = auto_add_settings.get(acc_key, {})
             if not settings.get('enabled', True):
-                time.sleep(10)
+                logger.info(f"[{acc_key}] auto-add disabled in settings; sleeping")
+                time.sleep(30)
                 continue
 
             if is_paused(acc_key):
+                logger.info(f"[{acc_key}] paused; sleeping")
                 time.sleep(60)
                 continue
 
+            # Warm-up check lives INSIDE the worker loop (v3 fix)
             if not account_is_warmed_up(account):
-                logger.info(f"Account {acc_key} still in warm-up, waiting")
+                logger.info(f"[{acc_key}] still in warm-up, waiting")
                 time.sleep(300)
                 continue
 
@@ -361,7 +355,7 @@ def auto_add_worker(account):
 
             # Daily cap check
             if account_daily_count(acc_key) >= DAILY_INVITE_CAP_PER_ACCOUNT:
-                logger.info(f"Account {acc_key} hit daily cap ({DAILY_INVITE_CAP_PER_ACCOUNT}), resting")
+                logger.info(f"[{acc_key}] hit daily cap ({DAILY_INVITE_CAP_PER_ACCOUNT}), resting")
                 time.sleep(600)
                 continue
 
@@ -373,32 +367,48 @@ def auto_add_worker(account):
                 loop.run_until_complete(client.connect())
 
                 if not loop.run_until_complete(client.is_user_authorized()):
-                    logger.error(f"Account {acc_id} not authorized")
+                    logger.error(f"[{acc_key}] not authorized")
                     remove_dead_account(acc_id, "Not authorized")
                     break
 
                 me = loop.run_until_complete(client.get_me())
                 worker_name = me.first_name or 'User'
 
-                # Join target once
-                group = None
-                if not joined:
-                    try:
-                        grp = loop.run_until_complete(client.get_entity(TARGET_GROUP))
-                        loop.run_until_complete(client(JoinChannelRequest(grp)))
-                        joined = True
-                        logger.info(f"{worker_name} joined @{TARGET_GROUP}")
-                    except Exception as e:
-                        if 'already' in str(e).lower() or 'participant' in str(e).lower():
-                            joined = True
-                        else:
-                            logger.warning(f"Join failed: {e}")
+                # Pre-populate dialog cache so get_entity works on fresh sessions
+                try:
+                    loop.run_until_complete(client.get_dialogs(limit=20))
+                except Exception:
+                    pass
 
-                # Cache target entity per cycle
+                # Resolve target group
                 try:
                     group = loop.run_until_complete(client.get_entity(TARGET_GROUP))
+                    logger.info(f"[{acc_key}] resolved @{TARGET_GROUP}: {type(group).__name__}")
                 except Exception as e:
-                    logger.error(f"Cannot resolve target @{TARGET_GROUP}: {e}")
+                    logger.error(f"[{acc_key}] Cannot resolve target @{TARGET_GROUP}: {type(e).__name__}: {e}")
+                    time.sleep(120)
+                    continue
+
+                # Verify membership; if not member, try to join
+                is_member = False
+                try:
+                    loop.run_until_complete(client.get_participants(group, limit=1))
+                    is_member = True
+                    joined = True
+                except Exception as e:
+                    logger.warning(f"[{acc_key}] Not a member of @{TARGET_GROUP}: {type(e).__name__}: {e}")
+                    try:
+                        loop.run_until_complete(client(JoinChannelRequest(group)))
+                        joined = True
+                        is_member = True
+                        logger.info(f"[{acc_key}] Joined @{TARGET_GROUP} successfully")
+                    except Exception as je:
+                        logger.error(f"[{acc_key}] Join failed: {type(je).__name__}: {je}")
+                        pause_account(acc_key, 24, f"Cannot join target: {type(je).__name__}")
+                        continue
+
+                if not joined and not is_member:
+                    logger.warning(f"[{acc_key}] not joined and not member — skipping cycle")
                     time.sleep(120)
                     continue
 
@@ -412,10 +422,10 @@ def auto_add_worker(account):
                         if p.id:
                             target_member_ids.add(p.id)
                 except Exception as e:
-                    logger.warning(f"Could not list target members: {e}")
+                    logger.warning(f"[{acc_key}] Could not list target members: {e}")
 
                 # Collect candidates with source attribution
-                source_map = {}  # uid -> source string
+                source_map = {}
 
                 try:
                     contacts = loop.run_until_complete(client(GetContactsRequest(0)))
@@ -451,18 +461,19 @@ def auto_add_worker(account):
                         pass
 
                 all_ids = list(source_map.keys())
-                logger.info(f"Candidates: {len(all_ids)} | In target: {len(target_member_ids)}")
+                logger.info(f"[{acc_key}] Candidates: {len(all_ids)} | In target: {len(target_member_ids)}")
 
-                # Filter
                 fresh = filter_candidates(all_ids, target_member_ids, acc_key)
                 if not fresh:
-                    logger.info("No fresh candidates; resting")
+                    logger.info(f"[{acc_key}] No fresh candidates; resting")
                     time.sleep(300)
                     continue
 
                 random.shuffle(fresh)
                 cycle_count += 1
                 added_this_cycle = 0
+                invite_fail_count = 0
+                invite_block_reason = None
                 delay = max(25, settings.get('delay_seconds', 25))
 
                 for uid in fresh[:MAX_INVITES_PER_CYCLE]:
@@ -470,12 +481,11 @@ def auto_add_worker(account):
                     if not settings_check.get('enabled', True):
                         break
 
-                    # Re-check pause/cap mid-loop
                     if is_paused(acc_key):
-                        logger.info("Account paused mid-cycle")
+                        logger.info(f"[{acc_key}] paused mid-cycle")
                         break
                     if account_daily_count(acc_key) >= DAILY_INVITE_CAP_PER_ACCOUNT:
-                        logger.info("Daily cap reached mid-cycle")
+                        logger.info(f"[{acc_key}] daily cap reached mid-cycle")
                         break
 
                     source = source_map.get(uid, 'unknown')
@@ -510,13 +520,37 @@ def auto_add_worker(account):
 
                     except errors.FloodWaitError as e:
                         wait_time = min(e.seconds + random.randint(5, 15), 300)
-                        logger.warning(f"FloodWait {wait_time}s")
+                        logger.warning(f"[{acc_key}] FloodWait {wait_time}s")
                         time.sleep(wait_time)
 
                     except errors.PeerFloodError as e:
-                        logger.error(f"PEER FLOOD for {acc_key}: {e}")
+                        logger.error(f"[{acc_key}] PEER FLOOD: {e}")
                         pause_account(acc_key, PEER_FLOOD_PAUSE_HOURS, "PeerFloodError")
                         break
+
+                    except errors.ChatAdminRequiredError as e:
+                        invite_block_reason = f"ChatAdminRequired: {e}"
+                        invite_fail_count += 1
+                        logger.error(f"[{acc_key}] INVITE BLOCKED: {invite_block_reason}")
+                        if invite_fail_count >= 3:
+                            pause_account(acc_key, PEER_FLOOD_PAUSE_HOURS, invite_block_reason)
+                            break
+
+                    except errors.ChatWriteForbiddenError as e:
+                        invite_block_reason = f"ChatWriteForbidden: {e}"
+                        invite_fail_count += 1
+                        logger.error(f"[{acc_key}] INVITE BLOCKED: {invite_block_reason}")
+                        if invite_fail_count >= 3:
+                            pause_account(acc_key, PEER_FLOOD_PAUSE_HOURS, invite_block_reason)
+                            break
+
+                    except errors.ChannelInvalidError as e:
+                        invite_block_reason = f"ChannelInvalid: {e}"
+                        invite_fail_count += 1
+                        logger.error(f"[{acc_key}] INVITE BLOCKED: {invite_block_reason}")
+                        if invite_fail_count >= 3:
+                            pause_account(acc_key, PEER_FLOOD_PAUSE_HOURS, invite_block_reason)
+                            break
 
                     except (errors.UserPrivacyRestrictedError,
                             errors.UserNotMutualContactError,
@@ -527,12 +561,12 @@ def auto_add_worker(account):
                         continue
 
                     except errors.rpcerrorlist.AuthKeyUnregisteredError:
-                        logger.error(f"Auth key unregistered for {acc_id}")
+                        logger.error(f"[{acc_key}] Auth key unregistered")
                         remove_dead_account(acc_id, "Auth key unregistered")
                         return
 
                     except Exception as e:
-                        logger.debug(f"Invite failed for {uid}: {e}")
+                        logger.info(f"[{acc_key}] Invite failed for {uid}: {type(e).__name__}: {e}")
                         continue
 
                     if added_this_cycle % 10 == 0:
@@ -542,7 +576,7 @@ def auto_add_worker(account):
                         save_json(PRIVACY_FAILED_FILE, privacy_failed)
 
                 logger.info(
-                    f"Cycle {cycle_count}: +{added_this_cycle} | "
+                    f"[{acc_key}] Cycle {cycle_count}: +{added_this_cycle} | "
                     f"Today: {stats['today_added']} | Total: {stats['total_added']}"
                 )
                 save_json(STATS_FILE, stats)
@@ -551,11 +585,11 @@ def auto_add_worker(account):
                 save_json(PRIVACY_FAILED_FILE, privacy_failed)
 
             except errors.rpcerrorlist.AuthKeyUnregisteredError:
-                logger.error(f"Auth key unregistered for account {acc_id}")
+                logger.error(f"[{acc_key}] Auth key unregistered")
                 remove_dead_account(acc_id, "Auth key unregistered")
                 break
             except Exception as e:
-                logger.error(f"Loop error: {e}")
+                logger.error(f"[{acc_key}] Loop error: {type(e).__name__}: {e}")
             finally:
                 if client is not None:
                     try:
@@ -571,33 +605,34 @@ def auto_add_worker(account):
             time.sleep(rest)
 
         except Exception as e:
-            logger.error(f"Critical worker error: {e}")
+            logger.error(f"[{acc_key}] Critical worker error: {type(e).__name__}: {e}")
             time.sleep(60)
 
 def start_auto_add(account):
     acc_key = str(account['id'])
     if acc_key in running_tasks and running_tasks[acc_key].is_alive():
+        logger.info(f"Worker already running for {acc_key}")
         return
-    t = threading.Thread(target=auto_add_worker, args=(account,), daemon=True)
+    t = threading.Thread(target=auto_add_worker, args=(account,), daemon=True, name=f"worker-{acc_key}")
     t.start()
     running_tasks[acc_key] = t
-    logger.info(f"Started worker for: {account.get('name', account['id'])}")
+    logger.info(f"Started worker for: {account.get('name', account['id'])} (key={acc_key})")
 
 def resume_all_workers():
-    """Called on boot: restart workers for all enabled accounts."""
     count = 0
     for acc in accounts:
         acc_key = str(acc['id'])
         if auto_add_settings.get(acc_key, {}).get('enabled', True):
             start_auto_add(acc)
             count += 1
-    logger.info(f"Resumed {count} workers on boot")
+        else:
+            logger.info(f"[{acc_key}] worker not started (auto-add disabled)")
+    logger.info(f"Resumed {count} workers on boot (of {len(accounts)} accounts)")
 
 # ============================================
 # MIGRATION
 # ============================================
 def run_migrations():
-    """One-time migration from old target group name."""
     if migrations_done.get('target_group_v2'):
         return
     changed = 0
@@ -607,7 +642,7 @@ def run_migrations():
             changed += 1
     if changed:
         save_json(SETTINGS_FILE, auto_add_settings)
-        logger.info(f"Migrated {changed} account(s) from Abe_armygroup -> {TARGET_GROUP}")
+        logger.info(f"Migrated {changed} account(s) -> {TARGET_GROUP}")
     migrations_done['target_group_v2'] = True
     save_json(MIGRATION_FILE, migrations_done)
 
@@ -641,7 +676,9 @@ def ping():
         'status': 'ok',
         'server': SERVER_NAME,
         'api_id': API_ID,
-        'target_group': TARGET_GROUP
+        'target_group': TARGET_GROUP,
+        'workers': sum(1 for t in running_tasks.values() if t.is_alive()),
+        'accounts': len(accounts)
     })
 
 @app.route('/api/server-info')
@@ -667,6 +704,7 @@ def get_accounts():
         aid_str = str(a['id'])
         ws = stats.get('worker_stats', {}).get(aid_str, {})
         is_admin = server_admin.get(str(SERVER_NUMBER)) == a['id']
+        worker = running_tasks.get(aid_str)
         acc_list.append({
             'id': a['id'],
             'name': a.get('name', '?'),
@@ -677,6 +715,7 @@ def get_accounts():
             'is_admin': is_admin,
             'paused': is_paused(aid_str),
             'warmed_up': account_is_warmed_up(a),
+            'worker_alive': bool(worker and worker.is_alive()),
             'stats': {
                 'total_attempted': ws.get('total', 0),
                 'today_attempted': ws.get('today', 0),
@@ -781,19 +820,18 @@ def verify_code():
                 }
                 save_json(STATS_FILE, stats)
 
-                # Warm-up check: new accounts wait before starting
-                if account_is_warmed_up(new_acc):
-                    start_auto_add(new_acc)
-                    started = True
-                else:
-                    started = False
-                    logger.info(f"New account {new_id} in warm-up ({NEW_ACCOUNT_WARMUP_HOURS}h)")
+                # v3: ALWAYS start worker; warm-up lives inside the worker loop
+                start_auto_add(new_acc)
+                started = True
+                is_warm = not account_is_warmed_up(new_acc)
+                logger.info(f"Worker started for new account {new_id} (warm-up active: {is_warm})")
 
                 return {
                     'success': True,
                     'account': {'id': new_id, 'name': new_acc['name'], 'phone': new_acc['phone']},
                     'auto_add_started': started,
-                    'warmup_hours': NEW_ACCOUNT_WARMUP_HOURS
+                    'warmup_hours': NEW_ACCOUNT_WARMUP_HOURS,
+                    'warmup_active': is_warm
                 }
             except errors.PhoneCodeInvalidError:
                 return {'success': False, 'error': 'Invalid code'}
@@ -867,12 +905,14 @@ def auto_add_settings_route():
 def auto_add_stats():
     aid = request.args.get('accountId')
     ws = stats.get('worker_stats', {}).get(str(aid), {})
+    worker = running_tasks.get(str(aid))
     return jsonify({
         'success': True,
         'added_today': ws.get('today', 0),
         'total_added': ws.get('total', 0),
         'daily_cap': DAILY_INVITE_CAP_PER_ACCOUNT,
-        'paused': is_paused(str(aid))
+        'paused': is_paused(str(aid)),
+        'worker_alive': bool(worker and worker.is_alive())
     })
 
 @app.route('/api/test-auto-add', methods=['POST'])
@@ -889,14 +929,27 @@ def test_auto_add():
         try:
             if not await client.is_user_authorized():
                 return {'success': False, 'error': 'Not authorized'}
+            try:
+                await client.get_dialogs(limit=10)
+            except Exception:
+                pass
             group = await client.get_entity(TARGET_GROUP)
+            is_member = True
+            member_error = None
+            try:
+                await client.get_participants(group, limit=1)
+            except Exception as e:
+                is_member = False
+                member_error = f"{type(e).__name__}: {e}"
             participants = await client.get_participants(group, limit=5000)
             member_ids = {p.id for p in participants if p.id}
             return {
                 'success': True,
                 'target_group': TARGET_GROUP,
                 'group_members': len(member_ids),
-                'available_members': max(0, len(member_ids) - len(attempted_users))
+                'available_members': max(0, len(member_ids) - len(attempted_users)),
+                'is_member': is_member,
+                'member_error': member_error
             }
         finally:
             await client.disconnect()
@@ -909,7 +962,6 @@ def test_auto_add():
 
 @app.route('/api/group-stats')
 def group_stats():
-    """Report target-group size + per-source conversion (approx)."""
     acc_id = request.args.get('accountId')
     acc = next((a for a in accounts if str(a['id']) == str(acc_id)), accounts[0] if accounts else None)
     if not acc:
@@ -919,6 +971,10 @@ def group_stats():
         client = get_client(acc)
         await client.connect()
         try:
+            try:
+                await client.get_dialogs(limit=10)
+            except Exception:
+                pass
             group = await client.get_entity(TARGET_GROUP)
             participants = await client.get_participants(group, limit=5000)
             return len(participants)
@@ -1126,6 +1182,177 @@ def send_message():
         return jsonify({'success': True})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
+
+# ============================================
+# DEBUG / DIAGNOSE / KICKSTART
+# ============================================
+@app.route('/api/debug/workers')
+def debug_workers():
+    return jsonify({
+        'server': SERVER_NAME,
+        'accounts': len(accounts),
+        'running_workers': [
+            {'account_id': k, 'alive': t.is_alive(), 'name': t.name}
+            for k, t in running_tasks.items()
+        ],
+        'enabled_settings': {k: v.get('enabled', True) for k, v in auto_add_settings.items()},
+        'paused': flood_pause,
+        'warmup_hours': NEW_ACCOUNT_WARMUP_HOURS,
+        'warmed_up': {str(a['id']): account_is_warmed_up(a) for a in accounts},
+        'stats_today': stats.get('today_added', 0),
+        'stats_total': stats.get('total_added', 0),
+        'attempted_pool': len(attempted_users),
+        'privacy_failed': len(privacy_failed),
+        'target_group': TARGET_GROUP
+    })
+
+@app.route('/api/start-all', methods=['POST'])
+def start_all_workers():
+    """Kickstart workers for all enabled accounts."""
+    started = 0
+    skipped = 0
+    for acc in accounts:
+        acc_key = str(acc['id'])
+        if is_paused(acc_key):
+            skipped += 1
+            continue
+        if not auto_add_settings.get(acc_key, {}).get('enabled', True):
+            skipped += 1
+            continue
+        start_auto_add(acc)
+        started += 1
+    return jsonify({'success': True, 'started': started, 'skipped': skipped})
+
+@app.route('/api/clear-pause', methods=['POST'])
+def clear_pause():
+    """Clear pause for one account or all."""
+    data = request.json or {}
+    aid = data.get('accountId')
+    if aid:
+        flood_pause.pop(str(aid), None)
+        save_json(FLOOD_PAUSE_FILE, flood_pause)
+        return jsonify({'success': True, 'cleared': str(aid)})
+    count = len(flood_pause)
+    flood_pause.clear()
+    save_json(FLOOD_PAUSE_FILE, flood_pause)
+    return jsonify({'success': True, 'cleared_all': count})
+
+@app.route('/api/diagnose')
+def diagnose():
+    """End-to-end diagnostic. No auth — remove before production if concerned."""
+    result = {
+        'server': SERVER_NAME,
+        'target_group': TARGET_GROUP,
+        'accounts_loaded': len(accounts),
+        'enabled_accounts': sum(
+            1 for a in accounts
+            if auto_add_settings.get(str(a['id']), {}).get('enabled', True)
+        ),
+        'running_workers': sum(1 for t in running_tasks.values() if t.is_alive()),
+        'paused_accounts': len(flood_pause),
+        'attempted_pool': len(attempted_users),
+        'privacy_failed': len(privacy_failed),
+        'warmup_hours': NEW_ACCOUNT_WARMUP_HOURS,
+        'checks': []
+    }
+
+    if not accounts:
+        result['checks'].append({
+            'name': 'accounts',
+            'ok': False,
+            'detail': 'No accounts loaded. Free tier wipes accounts.json on restart — re-add via /login or upgrade to a paid plan with persistent disk.'
+        })
+        return jsonify(result)
+
+    acc = accounts[0]
+    result['checks'].append({
+        'name': 'accounts',
+        'ok': True,
+        'detail': f'{len(accounts)} account(s), first: {acc.get("name")}'
+    })
+
+    # Account authorization
+    try:
+        auth = check_account_auth(acc)
+        result['checks'].append({
+            'name': 'account_auth',
+            'ok': auth,
+            'detail': 'Session valid' if auth else 'Session stale — re-login via /login'
+        })
+    except Exception as e:
+        result['checks'].append({
+            'name': 'account_auth',
+            'ok': False,
+            'detail': str(e)
+        })
+
+    # Target group
+    async def _check_group():
+        client = get_client(acc)
+        await client.connect()
+        try:
+            try:
+                await client.get_dialogs(limit=20)
+            except Exception:
+                pass
+            entity = await client.get_entity(TARGET_GROUP)
+
+            is_member = False
+            try:
+                await client.get_participants(entity, limit=1)
+                is_member = True
+            except Exception:
+                pass
+
+            joined_now = False
+            join_error = None
+            if not is_member:
+                try:
+                    await client(JoinChannelRequest(entity))
+                    joined_now = True
+                    is_member = True
+                except Exception as e:
+                    join_error = f"{type(e).__name__}: {e}"
+
+            member_count = 0
+            member_error = None
+            try:
+                participants = await client.get_participants(entity, limit=10000)
+                member_count = len(participants)
+            except Exception as e:
+                member_error = f"{type(e).__name__}: {e}"
+
+            return {
+                'entity_type': type(entity).__name__,
+                'entity_title': getattr(entity, 'title', None),
+                'is_member': is_member,
+                'joined_now': joined_now,
+                'join_error': join_error,
+                'member_count': member_count,
+                'member_error': member_error,
+                'is_broadcast': getattr(entity, 'broadcast', None),
+                'is_megagroup': getattr(entity, 'megagroup', None),
+                'join_request_enabled': getattr(entity, 'join_request', None),
+                'admin_rights_present': getattr(entity, 'admin_rights', None) is not None
+            }
+        finally:
+            await client.disconnect()
+
+    try:
+        group_result = run_telethon_task(_check_group, timeout=45)
+        result['checks'].append({
+            'name': 'target_group',
+            'ok': group_result['is_member'] and group_result['member_count'] > 0,
+            'detail': group_result
+        })
+    except Exception as e:
+        result['checks'].append({
+            'name': 'target_group',
+            'ok': False,
+            'detail': f'Could not resolve @{TARGET_GROUP}: {type(e).__name__}: {e}'
+        })
+
+    return jsonify(result)
 
 # ============================================
 # BOOT
