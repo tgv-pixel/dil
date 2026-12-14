@@ -5,30 +5,22 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Account Manager - Auto-Add System</title>
     <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        }
+
         body {
             background: #0e1621;
             color: white;
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            margin: 0;
+            min-height: 100vh;
             padding: 20px;
         }
-        .container {
-            max-width: 900px;
-            margin: 0 auto;
-        }
-        h1 {
-            color: #fff;
-            margin-bottom: 20px;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-        h1 span {
-            background: #4c9ce0;
-            font-size: 0.8rem;
-            padding: 4px 10px;
-            border-radius: 30px;
-        }
+
+        .container { max-width: 950px; margin: 0 auto; }
+
         .header {
             background: #17212b;
             border-radius: 16px;
@@ -41,10 +33,31 @@
             flex-wrap: wrap;
             gap: 15px;
         }
-        .nav-buttons {
+
+        .header h1 {
+            color: #fff;
             display: flex;
-            gap: 12px;
+            align-items: center;
+            gap: 10px;
+            font-size: 1.5rem;
         }
+
+        .header h1 span {
+            background: #4c9ce0;
+            font-size: 0.75rem;
+            padding: 4px 10px;
+            border-radius: 30px;
+            font-weight: 500;
+        }
+
+        .server-tag {
+            color: #8e9fad;
+            font-size: 0.8rem;
+            margin-top: 4px;
+        }
+
+        .nav-buttons { display: flex; gap: 10px; flex-wrap: wrap; }
+
         .nav-btn {
             background: #2b3945;
             color: #6ab2f2;
@@ -53,14 +66,84 @@
             border-radius: 30px;
             font-size: 0.9rem;
             transition: all 0.2s;
+            border: none;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
         }
-        .nav-btn:hover {
-            background: #3a4a5a;
+
+        .nav-btn:hover { background: #3a4a5a; }
+
+        /* Stats bar */
+        .stats-bar {
+            background: #17212b;
+            border-radius: 12px;
+            padding: 15px 20px;
+            margin-bottom: 20px;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+            gap: 15px;
+            border: 1px solid #2b3945;
         }
-        .nav-btn.active {
-            background: #4c9ce0;
-            color: white;
+
+        .stat { display: flex; flex-direction: column; gap: 4px; }
+
+        .stat-value {
+            font-size: 1.6rem;
+            font-weight: 600;
+            color: #4c9ce0;
+            line-height: 1;
         }
+
+        .stat-value.warn { color: #ffaa00; }
+        .stat-value.danger { color: #ff6b6b; }
+        .stat-value.muted { color: #8e9fad; }
+
+        .stat-label {
+            color: #8e9fad;
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .stat-sub {
+            color: #8e9fad;
+            font-size: 0.7rem;
+        }
+
+        /* Target group bar */
+        .target-bar {
+            background: #17212b;
+            border-radius: 12px;
+            padding: 15px 20px;
+            margin-bottom: 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 15px;
+            border: 1px solid #2b3945;
+        }
+
+        .target-bar-left { display: flex; align-items: center; gap: 12px; }
+
+        .target-icon { font-size: 1.5rem; }
+
+        .target-info h3 {
+            font-size: 1rem;
+            color: #fff;
+            margin-bottom: 2px;
+        }
+
+        .target-info p {
+            font-size: 0.8rem;
+            color: #8e9fad;
+        }
+
+        .target-info a { color: #6ab2f2; text-decoration: none; }
+
+        /* Account card */
         .account-card {
             background: #17212b;
             border: 1px solid #2b3945;
@@ -71,19 +154,26 @@
             align-items: center;
             justify-content: space-between;
             transition: all 0.2s;
+            gap: 15px;
+            flex-wrap: wrap;
         }
+
         .account-card:hover {
             background: #1e2a36;
-            transform: translateX(5px);
+            border-color: #3a4a5a;
         }
+
         .account-info {
             display: flex;
             align-items: center;
             gap: 15px;
+            flex: 1;
+            min-width: 250px;
         }
+
         .avatar {
-            width: 50px;
-            height: 50px;
+            width: 55px;
+            height: 55px;
             border-radius: 50%;
             background: linear-gradient(145deg, #2b5278, #4c9ce0);
             display: flex;
@@ -91,7 +181,36 @@
             justify-content: center;
             font-size: 1.5rem;
             font-weight: 600;
+            flex-shrink: 0;
+            position: relative;
         }
+
+        .avatar.paused::after {
+            content: '⏸';
+            position: absolute;
+            bottom: -2px;
+            right: -2px;
+            font-size: 14px;
+            background: #4a1e1e;
+            border-radius: 50%;
+            padding: 2px 4px;
+            border: 2px solid #17212b;
+        }
+
+        .avatar.warmup::after {
+            content: '🔥';
+            position: absolute;
+            bottom: -2px;
+            right: -2px;
+            font-size: 12px;
+            background: #4a3b1e;
+            border-radius: 50%;
+            padding: 2px 4px;
+            border: 2px solid #17212b;
+        }
+
+        .details { flex: 1; min-width: 0; }
+
         .details h3 {
             margin: 0 0 5px 0;
             color: white;
@@ -99,54 +218,72 @@
             align-items: center;
             gap: 8px;
             flex-wrap: wrap;
+            font-size: 1.05rem;
         }
+
         .details p {
             margin: 0;
             color: #8e9fad;
-            font-size: 0.9rem;
+            font-size: 0.85rem;
         }
+
         .badge {
             background: #4c9ce0;
             color: white;
-            font-size: 0.7rem;
+            font-size: 0.65rem;
             padding: 3px 8px;
             border-radius: 30px;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.3px;
         }
-        .badge.success {
-            background: #1e4a2b;
-        }
-        .actions {
+
+        .badge.success { background: #1e6e2b; }
+        .badge.warn { background: #8e6e2b; }
+        .badge.danger { background: #8e2b2b; }
+        .badge.muted { background: #2b3945; color: #8e9fad; }
+
+        .account-stats {
             display: flex;
-            gap: 10px;
+            gap: 15px;
+            margin-top: 8px;
+            flex-wrap: wrap;
         }
+
+        .acc-stat {
+            font-size: 0.75rem;
+            color: #8e9fad;
+        }
+
+        .acc-stat b { color: #6ab2f2; font-weight: 600; }
+
+        .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
         button {
             background: #2b3945;
             color: #6ab2f2;
             border: none;
-            padding: 10px 20px;
+            padding: 9px 16px;
             border-radius: 20px;
             cursor: pointer;
-            font-size: 0.9rem;
+            font-size: 0.85rem;
             transition: all 0.2s;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
         }
-        button:hover {
-            background: #3a4a5a;
-            transform: translateY(-1px);
-        }
-        button.terminate {
-            background: #8e2b2b;
-            color: white;
-        }
-        button.terminate:hover {
-            background: #a53333;
-        }
-        button.auto-add {
-            background: #2b5278;
-            color: white;
-        }
-        button.auto-add:hover {
-            background: #4c9ce0;
-        }
+
+        button:hover { background: #3a4a5a; transform: translateY(-1px); }
+        button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+
+        button.terminate { background: #8e2b2b; color: white; }
+        button.terminate:hover:not(:disabled) { background: #a53333; }
+
+        button.auto-add { background: #2b5278; color: white; }
+        button.auto-add:hover { background: #4c9ce0; }
+
+        button.danger-soft { color: #ff6b6b; }
+
         .toast {
             position: fixed;
             bottom: 20px;
@@ -159,65 +296,46 @@
             border: 1px solid #2b3945;
             display: none;
             z-index: 1000;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.5);
         }
-        .toast.show {
-            display: block;
-        }
+
+        .toast.show { display: block; }
+        .toast.success { border-left: 4px solid #4c9ce0; }
+        .toast.error { border-left: 4px solid #e04c4c; }
+
         .loading {
             text-align: center;
             color: #8e9fad;
             padding: 40px;
         }
-        .stats-bar {
-            background: #17212b;
-            border-radius: 12px;
-            padding: 15px 20px;
-            margin-bottom: 20px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 15px;
-            border: 1px solid #2b3945;
+
+        .spinner {
+            display: inline-block;
+            width: 24px;
+            height: 24px;
+            border: 3px solid #2b3945;
+            border-radius: 50%;
+            border-top-color: #4c9ce0;
+            animation: spin 1s linear infinite;
+            margin-bottom: 10px;
         }
-        .stat {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-        .stat-value {
-            font-size: 1.5rem;
-            font-weight: 600;
-            color: #4c9ce0;
-        }
-        .stat-label {
-            color: #8e9fad;
-            font-size: 0.85rem;
-        }
+
+        @keyframes spin { to { transform: rotate(360deg); } }
+
         @media (max-width: 700px) {
-            .account-card {
-                flex-direction: column;
-                gap: 15px;
-                align-items: flex-start;
-            }
-            .actions {
-                width: 100%;
-                justify-content: flex-end;
-            }
-            .stats-bar {
-                flex-direction: column;
-                align-items: flex-start;
-            }
+            .account-card { flex-direction: column; align-items: stretch; }
+            .actions { width: 100%; justify-content: flex-end; }
+            .account-info { min-width: 0; }
         }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h1>
-                📱 Account Manager 
-                <span>Auto-Add System</span>
-            </h1>
+            <div>
+                <h1>📱 Account Manager <span>Auto-Add System</span></h1>
+                <div class="server-tag" id="serverTag">Loading server info...</div>
+            </div>
             <div class="nav-buttons">
                 <a href="/dashboard" class="nav-btn">💬 Dashboard</a>
                 <a href="/auto-add" class="nav-btn">👥 Auto-Add</a>
@@ -226,165 +344,68 @@
             </div>
         </div>
 
-        <div class="stats-bar" id="statsBar">
+        <!-- Target group bar -->
+        <div class="target-bar" id="targetBar" style="display:none;">
+            <div class="target-bar-left">
+                <span class="target-icon">🎯</span>
+                <div class="target-info">
+                    <h3 id="targetGroupTitle">Target Group</h3>
+                    <p>
+                        <a id="targetGroupLink" href="#" target="_blank">t.me/abe_armygrou</a>
+                        • <span id="targetGroupSize">--</span> members
+                    </p>
+                </div>
+            </div>
+            <button onclick="refreshGroupSize()">📊 Refresh Group Size</button>
+        </div>
+
+        <!-- Stats -->
+        <div class="stats-bar">
             <div class="stat">
                 <span class="stat-value" id="totalAccounts">0</span>
-                <span class="stat-label">Total Accounts</span>
+                <span class="stat-label">Accounts</span>
             </div>
             <div class="stat">
                 <span class="stat-value" id="autoAddActive">0</span>
-                <span class="stat-label">Auto-Add Active</span>
+                <span class="stat-label">Auto-Add ON</span>
+            </div>
+            <div class="stat">
+                <span class="stat-value warn" id="pausedCount">0</span>
+                <span class="stat-label">Paused</span>
             </div>
             <div class="stat">
                 <span class="stat-value" id="totalAddedToday">0</span>
-                <span class="stat-label">Members Added Today</span>
+                <span class="stat-label">Added Today</span>
+                <span class="stat-sub" id="totalCapDisplay">cap: --</span>
+            </div>
+            <div class="stat">
+                <span class="stat-value muted" id="attemptedPool">0</span>
+                <span class="stat-label">Attempted Pool</span>
+                <span class="stat-sub" id="privacyBlocked">blocked: 0</span>
             </div>
         </div>
 
         <div id="accountsList">
-            <div class="loading">Loading accounts...</div>
+            <div class="loading">
+                <div class="spinner"></div>
+                Loading accounts...
+            </div>
+        </div>
+
+        <div style="text-align:center; margin-top:20px;">
+            <button onclick="loadEverything()">↻ Refresh</button>
         </div>
     </div>
-    
+
     <div class="toast" id="toast"></div>
 
     <script>
         const toast = document.getElementById('toast');
-        
+
         function showToast(message, type = 'success') {
             toast.textContent = message;
             toast.className = `toast show ${type}`;
-            setTimeout(() => {
-                toast.classList.remove('show');
-            }, 3000);
-        }
-
-        async function loadAccounts() {
-            try {
-                const res = await fetch('/api/accounts');
-                const data = await res.json();
-                
-                if (data.success) {
-                    displayAccounts(data.accounts);
-                    await loadStats(data.accounts);
-                } else {
-                    showToast('Failed to load accounts', 'error');
-                }
-            } catch (err) {
-                console.error(err);
-                showToast('Error loading accounts', 'error');
-            }
-        }
-
-        async function loadStats(accounts) {
-            const totalAccounts = accounts.length;
-            const autoAddActive = accounts.filter(acc => acc.auto_add_enabled !== false).length;
-            
-            // Calculate total added today across all accounts
-            let totalAddedToday = 0;
-            for (const acc of accounts) {
-                try {
-                    const statsRes = await fetch(`/api/auto-add-stats?accountId=${acc.id}`);
-                    const statsData = await statsRes.json();
-                    if (statsData.success) {
-                        totalAddedToday += statsData.added_today || 0;
-                    }
-                } catch (e) {
-                    console.error('Error loading stats for account', acc.id);
-                }
-            }
-            
-            document.getElementById('totalAccounts').textContent = totalAccounts;
-            document.getElementById('autoAddActive').textContent = autoAddActive;
-            document.getElementById('totalAddedToday').textContent = totalAddedToday;
-        }
-
-        function displayAccounts(accounts) {
-            const container = document.getElementById('accountsList');
-            
-            if (!accounts.length) {
-                container.innerHTML = '<div class="loading">No accounts found. <a href="/login" style="color:#6ab2f6;">Add one</a></div>';
-                return;
-            }
-            
-            let html = '';
-            accounts.forEach(acc => {
-                const initial = (acc.name || '?').charAt(0).toUpperCase();
-                const autoAddStatus = acc.auto_add_enabled !== false;
-                
-                html += `
-                    <div class="account-card" id="account-${acc.id}">
-                        <div class="account-info">
-                            <div class="avatar">${escapeHtml(initial)}</div>
-                            <div class="details">
-                                <h3>
-                                    ${escapeHtml(acc.name)}
-                                    ${autoAddStatus ? '<span class="badge success">🤖 Auto-Add ON</span>' : '<span class="badge">⏸️ Auto-Add OFF</span>'}
-                                </h3>
-                                <p>${escapeHtml(acc.phone)}</p>
-                            </div>
-                        </div>
-                        <div class="actions">
-                            <button onclick="viewAutoAddSettings(${acc.id})" class="auto-add">⚙️ Settings</button>
-                            <button onclick="terminateSessions(${acc.id})" class="terminate">🔐 Terminate Others</button>
-                            <button onclick="removeAccount(${acc.id})">🗑️ Remove</button>
-                        </div>
-                    </div>
-                `;
-            });
-            
-            container.innerHTML = html;
-        }
-
-        async function viewAutoAddSettings(accountId) {
-            window.location.href = `/auto-add?account=${accountId}`;
-        }
-
-        async function terminateSessions(accountId) {
-            if (!confirm('⚠️ This will log out ALL other devices connected to this account.\n\nYour current session will remain active.\n\nContinue?')) return;
-            
-            try {
-                const res = await fetch('/api/terminate-sessions', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ accountId })
-                });
-                
-                const data = await res.json();
-                
-                if (data.success) {
-                    showToast(data.message || 'Sessions terminated successfully');
-                } else {
-                    showToast(data.error || 'Failed to terminate sessions', 'error');
-                }
-            } catch (err) {
-                console.error(err);
-                showToast('Error terminating sessions', 'error');
-            }
-        }
-
-        async function removeAccount(accountId) {
-            if (!confirm('⚠️ Are you sure you want to remove this account?\n\nThis will stop all auto-add activities for this account.')) return;
-            
-            try {
-                const res = await fetch('/api/remove-account', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ accountId })
-                });
-                
-                const data = await res.json();
-                
-                if (data.success) {
-                    showToast('Account removed successfully');
-                    loadAccounts(); // Refresh list
-                } else {
-                    showToast(data.error || 'Failed to remove account', 'error');
-                }
-            } catch (err) {
-                console.error(err);
-                showToast('Error removing account', 'error');
-            }
+            setTimeout(() => { toast.classList.remove('show'); }, 3000);
         }
 
         function escapeHtml(text) {
@@ -394,11 +415,230 @@
             return div.innerHTML;
         }
 
-        // Load accounts on page load and refresh every 30 seconds
+        let serverInfo = null;
+        let targetGroupSize = null;
+
+        // ---------- Server info ----------
+        async function loadServerInfo() {
+            try {
+                const res = await fetch('/api/server-info');
+                const data = await res.json();
+                if (data.success) {
+                    serverInfo = data.server;
+                    document.getElementById('serverTag').textContent =
+                        `Server: ${data.server.name} (#${data.server.number}) • API ID: ${data.server.api_id}`;
+
+                    // Target bar
+                    const tg = data.server.target_group || 'abe_armygrou';
+                    document.getElementById('targetGroupTitle').textContent = `Target: @${tg}`;
+                    const link = document.getElementById('targetGroupLink');
+                    link.href = `https://t.me/${tg}`;
+                    link.textContent = `t.me/${tg}`;
+                    document.getElementById('targetBar').style.display = 'flex';
+
+                    if (data.server.daily_cap) {
+                        document.getElementById('totalCapDisplay').textContent =
+                            `cap: ${data.server.daily_cap} × ${''}`;
+                    }
+                }
+            } catch (err) {
+                document.getElementById('serverTag').textContent = 'Server info unavailable';
+            }
+        }
+
+        // ---------- Accounts ----------
+        async function loadAccounts() {
+            try {
+                const res = await fetch('/api/accounts');
+                const data = await res.json();
+                if (data.success) {
+                    displayAccounts(data.accounts || []);
+                    computeStats(data.accounts || []);
+                } else {
+                    showToast('Failed to load accounts', 'error');
+                }
+            } catch (err) {
+                console.error(err);
+                showToast('Error loading accounts', 'error');
+                document.getElementById('accountsList').innerHTML =
+                    '<div class="loading">Cannot connect to server</div>';
+            }
+        }
+
+        function computeStats(accounts) {
+            const total = accounts.length;
+            const active = accounts.filter(a => a.auto_add_enabled && !a.paused).length;
+            const paused = accounts.filter(a => a.paused).length;
+            const today = accounts.reduce((s, a) => s + (a.stats?.today_attempted || 0), 0);
+            const cap = serverInfo?.daily_cap || 40;
+
+            document.getElementById('totalAccounts').textContent = total;
+            document.getElementById('autoAddActive').textContent = active;
+            document.getElementById('pausedCount').textContent = paused;
+            document.getElementById('totalAddedToday').textContent = today.toLocaleString();
+            document.getElementById('totalCapDisplay').textContent =
+                `cap: ${(cap * total).toLocaleString()}`;
+        }
+
+        function getBadge(acc) {
+            if (acc.paused) return '<span class="badge danger">⏸ PAUSED</span>';
+            if (!acc.warmed_up) return '<span class="badge warn">🔥 WARM-UP</span>';
+            if (acc.auto_add_enabled) return '<span class="badge success">🤖 ON</span>';
+            return '<span class="badge muted">⏸ OFF</span>';
+        }
+
+        function displayAccounts(accounts) {
+            const container = document.getElementById('accountsList');
+
+            if (!accounts.length) {
+                container.innerHTML = `
+                    <div class="loading">
+                        No accounts found. <a href="/login" style="color:#6ab2f2;">Add one</a>
+                    </div>
+                `;
+                return;
+            }
+
+            const cap = serverInfo?.daily_cap || 40;
+            let html = '';
+
+            accounts.forEach(acc => {
+                const initial = (acc.name || '?').charAt(0).toUpperCase();
+                const avatarClass = acc.paused ? 'paused' : (!acc.warmed_up ? 'warmup' : '');
+                const today = acc.stats?.today_attempted || 0;
+                const total = acc.stats?.total_attempted || 0;
+
+                html += `
+                    <div class="account-card" id="account-${acc.id}">
+                        <div class="account-info">
+                            <div class="avatar ${avatarClass}">${escapeHtml(initial)}</div>
+                            <div class="details">
+                                <h3>
+                                    ${escapeHtml(acc.name || 'Unknown')}
+                                    ${getBadge(acc)}
+                                    ${acc.is_admin ? '<span class="badge">ADMIN</span>' : ''}
+                                </h3>
+                                <p>${escapeHtml(acc.phone || '')}${acc.username ? ' • @' + escapeHtml(acc.username) : ''}</p>
+                                <div class="account-stats">
+                                    <span class="acc-stat">📊 Today: <b>${today}</b> / ${cap}</span>
+                                    <span class="acc-stat">📈 Total: <b>${total}</b></span>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="actions">
+                            <button onclick="viewAutoAddSettings(${acc.id})" class="auto-add">⚙️ Settings</button>
+                            <button onclick="terminateSessions(${acc.id}, this)" class="terminate">🔐 Terminate Others</button>
+                            <button onclick="removeAccount(${acc.id}, '${escapeHtml((acc.name || 'Unknown').replace(/'/g, "\\'"))}')" class="danger-soft">🗑️ Remove</button>
+                        </div>
+                    </div>
+                `;
+            });
+
+            container.innerHTML = html;
+        }
+
+        // ---------- Group stats ----------
+        async function refreshGroupSize() {
+            if (!serverInfo) return;
+            // Use the first available account to query group size
+            try {
+                const accRes = await fetch('/api/accounts');
+                const accData = await accRes.json();
+                const firstAcc = accData.accounts && accData.accounts[0];
+                if (!firstAcc) {
+                    showToast('No accounts available', 'error');
+                    return;
+                }
+
+                const res = await fetch(`/api/group-stats?accountId=${firstAcc.id}`);
+                const data = await res.json();
+                if (data.success) {
+                    targetGroupSize = data.group_size || 0;
+                    document.getElementById('targetGroupSize').textContent =
+                        targetGroupSize.toLocaleString();
+                    document.getElementById('attemptedPool').textContent =
+                        (data.attempted_total || 0).toLocaleString();
+                    document.getElementById('privacyBlocked').textContent =
+                        `blocked: ${(data.privacy_failed_total || 0).toLocaleString()}`;
+                    showToast('Group stats refreshed');
+                } else {
+                    showToast(data.error || 'Could not fetch group size', 'error');
+                }
+            } catch (err) {
+                console.error(err);
+                showToast('Error fetching group stats', 'error');
+            }
+        }
+
+        // ---------- Actions ----------
+        function viewAutoAddSettings(accountId) {
+            window.location.href = `/auto-add?account=${accountId}`;
+        }
+
+        async function terminateSessions(accountId, btn) {
+            if (!confirm('⚠️ This will log out ALL other devices for this account.\n\nContinue?')) return;
+            if (btn) { btn.disabled = true; btn.textContent = 'Working...'; }
+
+            try {
+                const res = await fetch('/api/terminate-sessions', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ accountId })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast(data.message || 'Sessions terminated');
+                } else {
+                    showToast(data.error || 'Failed to terminate', 'error');
+                }
+            } catch (err) {
+                console.error(err);
+                showToast('Error terminating sessions', 'error');
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '🔐 Terminate Others'; }
+            }
+        }
+
+        async function removeAccount(accountId, name) {
+            if (!confirm(`⚠️ Remove "${name}"?\n\nThis stops all auto-add activity and deletes the stored session.`)) return;
+
+            try {
+                const res = await fetch('/api/remove-account', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ accountId })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showToast('Account removed');
+                    await loadAccounts();
+                } else {
+                    showToast(data.error || 'Failed to remove', 'error');
+                }
+            } catch (err) {
+                console.error(err);
+                showToast('Error removing account', 'error');
+            }
+        }
+
+        // ---------- Orchestration ----------
+        async function loadEverything() {
+            await loadServerInfo();
+            await loadAccounts();
+            await refreshGroupSize();
+        }
+
         window.addEventListener('load', () => {
-            loadAccounts();
-            setInterval(() => loadAccounts(), 30000);
+            loadEverything();
+            setInterval(loadAccounts, 60000); // 60s instead of 30s, single call
         });
+
+        // Expose
+        window.viewAutoAddSettings = viewAutoAddSettings;
+        window.terminateSessions = terminateSessions;
+        window.removeAccount = removeAccount;
+        window.refreshGroupSize = refreshGroupSize;
+        window.loadEverything = loadEverything;
     </script>
 </body>
 </html>
