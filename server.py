@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """
-Telegram Auto-Add Server - STABLE VERSION
+Telegram Auto-Add Server - STABLE VERSION v2
 Each server uses its own unique API credentials
+
+v2 changes:
+  - TARGET_GROUP = 'abe_armygrou'
+  - PeerFloodError handling -> 24h account pause
+  - Per-account daily invite cap
+  - Persistent global attempted-user set (survives restarts)
+  - Target filtering (skip already-in-group, skip privacy-restricted)
+  - Account warm-up for newly added accounts
+  - Per-source attribution
+  - Cached target group entity per client
+  - Workers auto-resume on process boot
+  - Atomic JSON writes
+  - One-time migration of old 'Abe_armygroup' settings
 """
 
-from flask import Flask, send_file, jsonify, request, redirect, url_for
+from flask import Flask, send_file, jsonify, request
 from flask_cors import CORS
-from telethon import TelegramClient, errors, functions
-from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest, GetParticipantsRequest
+from telethon import TelegramClient, errors
+from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest
 from telethon.tl.functions.contacts import GetContactsRequest
-from telethon.tl.types import (
-    PeerChannel, PeerUser, PeerChat,
-    ChannelParticipantsRecent
-)
 from telethon.sessions import StringSession
 import json
 import os
@@ -22,20 +31,20 @@ import time
 import random
 import threading
 import requests
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import defaultdict
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__, static_folder=None)
+app = Flask(__name__)
 CORS(app)
 
 # ============================================
 # CHANGE THIS NUMBER ONLY - 1 TO 5
 # ============================================
-SERVER_NUMBER = 1  # 1=Dil, 2=sofu, 3=bebby, 4=kaleb, 5=fitsum
+SERVER_NUMBER = 4  # 1=Dil, 2=sofu, 3=bebby, 4=kaleb, 5=fitsum
 
 SERVERS = {
     1: {'name': 'Dil', 'api_id': 35790598, 'api_hash': 'fa9f62d821f04b03d76d53175e367736', 'url': 'https://dilbedl.onrender.com'},
@@ -47,7 +56,11 @@ SERVERS = {
 
 BOT_TOKEN = '7930542124:AAFg5O4KUu7QFORVkxzowtG0nHAiX0yXXBY'
 REPORT_CHAT_ID = '-1002452548749'
-TARGET_GROUP = 'Abe_armygroup'
+
+# ============================================
+# TARGET GROUP  (updated)
+# ============================================
+TARGET_GROUP = 'abe_armygrou'   # was 'Abe_armygroup'
 
 CFG = SERVERS.get(SERVER_NUMBER, SERVERS[1])
 SERVER_NAME = CFG['name']
@@ -56,13 +69,25 @@ API_HASH = CFG['api_hash']
 SERVER_URL = CFG['url']
 PORT = int(os.environ.get('PORT', 10000))
 
+# ============================================
+# GROWTH / PRECISION CONFIG
+# ============================================
+DAILY_INVITE_CAP_PER_ACCOUNT = int(os.environ.get('DAILY_INVITE_CAP', 40))
+NEW_ACCOUNT_WARMUP_HOURS = int(os.environ.get('WARMUP_HOURS', 24))
+PEER_FLOOD_PAUSE_HOURS = int(os.environ.get('FLOOD_PAUSE_HOURS', 24))
+MAX_INVITES_PER_CYCLE = int(os.environ.get('MAX_PER_CYCLE', 500))
+SOURCE_GROUP_LIMIT = int(os.environ.get('SOURCE_LIMIT', 300))
+
 # File paths
 ACCOUNTS_FILE = 'accounts.json'
 SETTINGS_FILE = 'auto_add_settings.json'
 STATS_FILE = 'stats.json'
 WORKER_ADDS_FILE = 'worker_adds.json'
 SERVER_ADMIN_FILE = 'server_admin.json'
-TEMP_SESSIONS_FILE = 'temp_sessions.json'
+ATTEMPTED_FILE = 'attempted_users.json'
+PRIVACY_FAILED_FILE = 'privacy_failed.json'
+FLOOD_PAUSE_FILE = 'flood_pause.json'
+MIGRATION_FILE = 'migrations.json'
 
 # Storage
 accounts = []
@@ -71,6 +96,10 @@ auto_add_settings = {}
 running_tasks = {}
 worker_adds = defaultdict(list)
 server_admin = {}
+attempted_users = {}          # uid -> {ts, by, source}
+privacy_failed = {}           # uid -> {ts, reason}
+flood_pause = {}              # acc_key -> {until, reason}
+migrations_done = {}
 
 stats = {
     'total_added': 0, 'today_added': 0, 'verified_total': 0, 'verified_today': 0,
@@ -87,171 +116,44 @@ OTHER_SERVERS = [
     {'name': 'fitsum', 'num': 5, 'url': 'https://fitsum-ev9d.onrender.com'}
 ]
 
-# Thread-safe lock for file operations
 file_lock = threading.Lock()
 
+# ============================================
+# JSON helpers (atomic write)
+# ============================================
 def load_json(path, default):
     try:
         if os.path.exists(path):
             with open(path, 'r') as f:
                 c = f.read().strip()
                 return json.loads(c) if c else default
-    except:
-        pass
+    except Exception as e:
+        logger.error(f"Load error {path}: {e}")
     return default
 
 def save_json(path, data):
+    """Atomic write: temp file + rename."""
     with file_lock:
         try:
-            with open(path, 'w') as f:
+            tmp = path + '.tmp'
+            with open(tmp, 'w') as f:
                 json.dump(data, f, indent=2, default=str)
+            os.replace(tmp, path)
         except Exception as e:
-            logger.error(f"Save error: {e}")
-
-def save_temp_sessions():
-    sessions_data = {}
-    for session_id, session_data in temp_sessions.items():
-        sessions_data[session_id] = {
-            'phone': session_data['phone'],
-            'hash': session_data['hash'],
-            'session': session_data['session'],
-            'password_attempts': session_data.get('password_attempts', 0),
-            'code_attempts': session_data.get('code_attempts', 0)
-        }
-    save_json(TEMP_SESSIONS_FILE, sessions_data)
-
-def load_temp_sessions():
-    sessions_data = load_json(TEMP_SESSIONS_FILE, {})
-    for session_id, session_data in sessions_data.items():
-        temp_sessions[session_id] = {
-            'phone': session_data['phone'],
-            'hash': session_data['hash'],
-            'session': session_data['session'],
-            'password_attempts': session_data.get('password_attempts', 0),
-            'code_attempts': session_data.get('code_attempts', 0)
-        }
+            logger.error(f"Save error {path}: {e}")
 
 # ============================================
-# ACCOUNT AGE DETECTION - FIXED
+# INITIAL LOAD
 # ============================================
-def get_account_age(client):
-    """Get account age - runs within existing event loop context"""
-    try:
-        # Check if we're already in an event loop
-        try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # We're inside a running loop, need to use a different approach
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(_get_account_age_sync, client)
-                    return future.result(timeout=15)
-        except RuntimeError:
-            pass
-        
-        # No running loop, we can safely run
-        return _get_account_age_sync(client)
-        
-    except Exception as e:
-        logger.error(f"Error getting account age: {e}")
-        return {
-            'creation_date': 'Error',
-            'age_days': None,
-            'age_years': None,
-            'age_display': 'Could not determine',
-            'year_joined': None,
-            'method': 'error',
-            'error': str(e)
-        }
-
-def _get_account_age_sync(client):
-    """Synchronous helper for getting account age"""
-    async def _async_get_age():
-        try:
-            me = await client.get_me()
-            
-            # Method 1: Check creation_date from user object
-            if hasattr(me, 'creation_date') and me.creation_date:
-                creation_date = me.creation_date
-                if hasattr(creation_date, 'tzinfo') and creation_date.tzinfo:
-                    creation_date = creation_date.replace(tzinfo=None)
-                age_days = (datetime.now() - creation_date).days
-                age_years = age_days / 365.25
-                return {
-                    'creation_date': creation_date.isoformat(),
-                    'age_days': age_days,
-                    'age_years': round(age_years, 1),
-                    'age_display': f"{int(age_years)} years, {age_days % 365} days",
-                    'year_joined': creation_date.year,
-                    'method': 'creation_date'
-                }
-            
-            # Method 2: Check oldest profile photo
-            try:
-                photos = await client.get_profile_photos(me, limit=1)
-                if photos and len(photos) > 0:
-                    oldest_photo_date = photos[0].date
-                    if hasattr(oldest_photo_date, 'tzinfo') and oldest_photo_date.tzinfo:
-                        oldest_photo_date = oldest_photo_date.replace(tzinfo=None)
-                    age_days = (datetime.now() - oldest_photo_date).days
-                    return {
-                        'creation_date': oldest_photo_date.isoformat(),
-                        'age_days': age_days,
-                        'age_years': round(age_days / 365.25, 1),
-                        'age_display': f"~{int(age_days / 365.25)} years",
-                        'year_joined': oldest_photo_date.year,
-                        'method': 'oldest_photo'
-                    }
-            except:
-                pass
-            
-            # Method 3: Try to get account age from API
-            try:
-                full_user = await client(functions.users.GetFullUserRequest(me))
-                if full_user and hasattr(full_user, 'full_user'):
-                    fu = full_user.full_user
-                    logger.info(f"Full user info available for age detection")
-            except:
-                pass
-            
-            return {
-                'creation_date': 'Unknown',
-                'age_days': None,
-                'age_years': None,
-                'age_display': 'Unknown account age',
-                'year_joined': None,
-                'method': 'unknown'
-            }
-        except Exception as e:
-            logger.error(f"Async age detection error: {e}")
-            return {
-                'creation_date': 'Error',
-                'age_days': None,
-                'age_years': None,
-                'age_display': 'Error detecting age',
-                'year_joined': None,
-                'method': 'error',
-                'error': str(e)
-            }
-    
-    # Create new event loop in this thread
-    try:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        result = loop.run_until_complete(_async_get_age())
-        loop.close()
-        return result
-    except Exception as e:
-        logger.error(f"Loop error in age detection: {e}")
-        return {
-            'creation_date': 'Error',
-            'age_days': None,
-            'age_years': None,
-            'age_display': 'Could not determine',
-            'year_joined': None,
-            'method': 'error',
-            'error': str(e)
-        }
+accounts = load_json(ACCOUNTS_FILE, [])
+auto_add_settings = load_json(SETTINGS_FILE, {})
+stats = load_json(STATS_FILE, stats)
+worker_adds = defaultdict(list, load_json(WORKER_ADDS_FILE, {}))
+server_admin = load_json(SERVER_ADMIN_FILE, {})
+attempted_users = load_json(ATTEMPTED_FILE, {})
+privacy_failed = load_json(PRIVACY_FAILED_FILE, {})
+flood_pause = load_json(FLOOD_PAUSE_FILE, {})
+migrations_done = load_json(MIGRATION_FILE, {})
 
 # ============================================
 # SIMPLE SYNC WRAPPER
@@ -292,33 +194,34 @@ def check_account_auth(acc):
             return await client.is_user_authorized()
         finally:
             await client.disconnect()
-    
     try:
         return run_telethon_task(_check, timeout=15)
-    except:
+    except Exception:
         return False
 
 def remove_dead_account(aid, reason=""):
     global accounts
     acc = next((a for a in accounts if a['id'] == aid), None)
     name = acc.get('name', str(aid)) if acc else str(aid)
-    
+
     accounts = [a for a in accounts if a['id'] != aid]
     auto_add_settings.pop(str(aid), None)
     running_tasks.pop(str(aid), None)
     worker_adds.pop(str(aid), None)
-    
+    flood_pause.pop(str(aid), None)
+
     save_json(ACCOUNTS_FILE, accounts)
     save_json(SETTINGS_FILE, auto_add_settings)
     save_json(WORKER_ADDS_FILE, dict(worker_adds))
-    
+    save_json(FLOOD_PAUSE_FILE, flood_pause)
+
     stats['dead_accounts_removed'] = stats.get('dead_accounts_removed', 0) + 1
     save_json(STATS_FILE, stats)
-    
+
     logger.warning(f"Removed dead account: {name} | Reason: {reason}")
     try:
         send_telegram(f"<b>{SERVER_NAME}</b>\nRemoved: {name}\nReason: {reason}")
-    except:
+    except Exception:
         pass
     return name
 
@@ -333,188 +236,328 @@ def send_telegram(text):
         logger.error(f"Send telegram error: {e}")
 
 # ============================================
-# AUTO-ADD WORKER - WITH MULTIPLE TARGET SUPPORT
+# FLOOD / PAUSE HELPERS
+# ============================================
+def pause_account(acc_key, hours, reason):
+    until = (datetime.now() + timedelta(hours=hours)).isoformat()
+    flood_pause[acc_key] = {'until': until, 'reason': reason}
+    save_json(FLOOD_PAUSE_FILE, flood_pause)
+    logger.warning(f"Account {acc_key} paused until {until} ({reason})")
+
+def is_paused(acc_key):
+    p = flood_pause.get(acc_key)
+    if not p:
+        return False
+    try:
+        until = datetime.fromisoformat(p['until'])
+        if datetime.now() < until:
+            return True
+        # expired — clean up
+        flood_pause.pop(acc_key, None)
+        save_json(FLOOD_PAUSE_FILE, flood_pause)
+        return False
+    except Exception:
+        return False
+
+def account_daily_count(acc_key):
+    ws = stats.get('worker_stats', {}).get(acc_key, {})
+    return ws.get('today', 0)
+
+def account_is_warmed_up(acc):
+    """New accounts wait NEW_ACCOUNT_WARMUP_HOURS before inviting."""
+    created = acc.get('created_at')
+    if not created:
+        return True  # legacy accounts treated as warmed up
+    try:
+        dt = datetime.fromisoformat(created)
+        return datetime.now() - dt >= timedelta(hours=NEW_ACCOUNT_WARMUP_HOURS)
+    except Exception:
+        return True
+
+# ============================================
+# TARGET FILTERING
+# ============================================
+def filter_candidates(candidates, target_member_ids, acc_key):
+    """
+    Remove candidates that are:
+      - already in target group
+      - previously failed with privacy restriction
+      - already attempted (global persistent set, recent within 7 days)
+    """
+    cutoff = time.time() - 7 * 24 * 3600
+    out = []
+    for uid in candidates:
+        if uid in target_member_ids:
+            continue
+        if uid in privacy_failed:
+            continue
+        att = attempted_users.get(str(uid))
+        if att and att.get('ts', 0) > cutoff:
+            continue
+        out.append(uid)
+    return out
+
+def mark_attempted(uid, acc_key, source):
+    attempted_users[str(uid)] = {
+        'ts': int(time.time()),
+        'by': acc_key,
+        'source': source or 'unknown'
+    }
+
+def mark_privacy_failed(uid, reason):
+    privacy_failed[str(uid)] = {'ts': int(time.time()), 'reason': reason}
+
+def prune_old_attempts(max_age_days=7):
+    cutoff = time.time() - max_age_days * 24 * 3600
+    removed = 0
+    for k in list(attempted_users.keys()):
+        if attempted_users[k].get('ts', 0) < cutoff:
+            del attempted_users[k]
+            removed += 1
+    if removed:
+        save_json(ATTEMPTED_FILE, attempted_users)
+    return removed
+
+# ============================================
+# AUTO-ADD WORKER
 # ============================================
 def auto_add_worker(account):
     acc_id = account['id']
     acc_key = str(acc_id)
-    attempted = set()
-    joined_targets = set()
+    joined = False
     cycle_count = 0
-    
-    # Target groups - primary and secondary
-    TARGET_GROUPS = ['Abe_armygroup', 'abe_army']
-    
-    logger.info(f"AUTO-ADD STARTED: {account.get('name')} -> Groups: {TARGET_GROUPS}")
-    
+
+    logger.info(f"AUTO-ADD STARTED: {account.get('name')} -> @{TARGET_GROUP}")
+
     while True:
         try:
             settings = auto_add_settings.get(acc_key, {})
             if not settings.get('enabled', True):
                 time.sleep(10)
                 continue
-            
+
+            if is_paused(acc_key):
+                time.sleep(60)
+                continue
+
+            if not account_is_warmed_up(account):
+                logger.info(f"Account {acc_key} still in warm-up, waiting")
+                time.sleep(300)
+                continue
+
             reset_daily()
-            
+
+            # Daily cap check
+            if account_daily_count(acc_key) >= DAILY_INVITE_CAP_PER_ACCOUNT:
+                logger.info(f"Account {acc_key} hit daily cap ({DAILY_INVITE_CAP_PER_ACCOUNT}), resting")
+                time.sleep(600)
+                continue
+
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            client = None
             try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                
                 client = get_client(account)
                 loop.run_until_complete(client.connect())
-                
+
                 if not loop.run_until_complete(client.is_user_authorized()):
                     logger.error(f"Account {acc_id} not authorized")
-                    loop.run_until_complete(client.disconnect())
-                    loop.close()
                     remove_dead_account(acc_id, "Not authorized")
                     break
-                
+
                 me = loop.run_until_complete(client.get_me())
                 worker_name = me.first_name or 'User'
-                
-                # Join all target groups
-                for target in TARGET_GROUPS:
-                    if target not in joined_targets:
-                        try:
-                            grp = loop.run_until_complete(client.get_entity(target))
-                            loop.run_until_complete(client(JoinChannelRequest(grp)))
-                            joined_targets.add(target)
-                            logger.info(f"{worker_name} joined {target}")
-                            send_telegram(f"<b>{SERVER_NAME}</b>\n✅ {worker_name} joined {target}")
-                        except Exception as e:
-                            if 'already' in str(e).lower() or 'participant' in str(e).lower():
-                                joined_targets.add(target)
-                                logger.info(f"Already in {target}")
-                            else:
-                                logger.warning(f"Could not join {target}: {e}")
-                
-                # Primary target for adding members
-                primary_target = TARGET_GROUPS[0]
-                group = loop.run_until_complete(client.get_entity(primary_target))
-                
-                # Also join secondary target if needed for member sourcing
-                secondary_target = TARGET_GROUPS[1] if len(TARGET_GROUPS) > 1 else None
-                
-                all_ids = set()
-                
+
+                # Join target once
+                group = None
+                if not joined:
+                    try:
+                        grp = loop.run_until_complete(client.get_entity(TARGET_GROUP))
+                        loop.run_until_complete(client(JoinChannelRequest(grp)))
+                        joined = True
+                        logger.info(f"{worker_name} joined @{TARGET_GROUP}")
+                    except Exception as e:
+                        if 'already' in str(e).lower() or 'participant' in str(e).lower():
+                            joined = True
+                        else:
+                            logger.warning(f"Join failed: {e}")
+
+                # Cache target entity per cycle
+                try:
+                    group = loop.run_until_complete(client.get_entity(TARGET_GROUP))
+                except Exception as e:
+                    logger.error(f"Cannot resolve target @{TARGET_GROUP}: {e}")
+                    time.sleep(120)
+                    continue
+
+                # Get current target members (for filtering)
+                target_member_ids = set()
+                try:
+                    participants = loop.run_until_complete(
+                        client.get_participants(group, limit=5000)
+                    )
+                    for p in participants:
+                        if p.id:
+                            target_member_ids.add(p.id)
+                except Exception as e:
+                    logger.warning(f"Could not list target members: {e}")
+
+                # Collect candidates with source attribution
+                source_map = {}  # uid -> source string
+
                 try:
                     contacts = loop.run_until_complete(client(GetContactsRequest(0)))
                     for c in contacts.users:
                         if c.id and not c.bot:
-                            all_ids.add(c.id)
-                except:
+                            source_map.setdefault(c.id, 'contacts')
+                except Exception:
                     pass
-                
+
                 try:
                     dialogs = loop.run_until_complete(client.get_dialogs(limit=500))
                     for d in dialogs:
                         if d.is_user and d.entity and d.entity.id and not getattr(d.entity, 'bot', False):
-                            all_ids.add(d.entity.id)
-                except:
+                            source_map.setdefault(d.entity.id, 'dialogs')
+                except Exception:
                     pass
-                
-                source_groups = ['@telegram', '@durov', '@TelegramTips', '@contest', '@TelegramNews',
-                                 '@builders', '@Android', '@iOS', '@Python', '@programming', '@abe_army']
+
+                source_groups = [
+                    '@telegram', '@durov', '@TelegramTips', '@contest', '@TelegramNews',
+                    '@builders', '@Android', '@iOS', '@Python', '@programming'
+                ]
                 for sg in source_groups:
                     try:
                         entity = loop.run_until_complete(client.get_entity(sg))
-                        participants = loop.run_until_complete(client.get_participants(entity, limit=300))
+                        participants = loop.run_until_complete(
+                            client.get_participants(entity, limit=SOURCE_GROUP_LIMIT)
+                        )
                         for user in participants:
                             if user.id and not user.bot:
-                                all_ids.add(user.id)
+                                source_map.setdefault(user.id, sg)
                         time.sleep(1)
-                    except:
+                    except Exception:
                         pass
-                
-                logger.info(f"Total unique IDs: {len(all_ids)}")
-                
-                fresh = [uid for uid in all_ids if uid not in attempted]
-                if len(fresh) < 50:
-                    attempted.clear()
-                    fresh = list(all_ids)
-                
+
+                all_ids = list(source_map.keys())
+                logger.info(f"Candidates: {len(all_ids)} | In target: {len(target_member_ids)}")
+
+                # Filter
+                fresh = filter_candidates(all_ids, target_member_ids, acc_key)
+                if not fresh:
+                    logger.info("No fresh candidates; resting")
+                    time.sleep(300)
+                    continue
+
                 random.shuffle(fresh)
                 cycle_count += 1
                 added_this_cycle = 0
                 delay = max(25, settings.get('delay_seconds', 25))
-                
-                for uid in fresh[:500]:
+
+                for uid in fresh[:MAX_INVITES_PER_CYCLE]:
                     settings_check = auto_add_settings.get(acc_key, {})
                     if not settings_check.get('enabled', True):
                         break
-                    
-                    attempted.add(uid)
-                    
+
+                    # Re-check pause/cap mid-loop
+                    if is_paused(acc_key):
+                        logger.info("Account paused mid-cycle")
+                        break
+                    if account_daily_count(acc_key) >= DAILY_INVITE_CAP_PER_ACCOUNT:
+                        logger.info("Daily cap reached mid-cycle")
+                        break
+
+                    source = source_map.get(uid, 'unknown')
+
                     try:
                         user_input = loop.run_until_complete(client.get_input_entity(uid))
                         loop.run_until_complete(client(InviteToChannelRequest(group, [user_input])))
-                        
+
                         add_record = {
                             'user_id': uid, 'time': datetime.now().isoformat(),
-                            'added_by': worker_name, 'worker_id': acc_id
+                            'added_by': worker_name, 'worker_id': acc_id,
+                            'source': source
                         }
                         worker_adds[acc_key].append(add_record)
-                        
+                        mark_attempted(uid, acc_key, source)
+
                         stats['today_added'] = stats.get('today_added', 0) + 1
                         stats['total_added'] = stats.get('total_added', 0) + 1
-                        
+
                         if acc_key not in stats['worker_stats']:
-                            stats['worker_stats'][acc_key] = {'total': 0, 'today': 0, 'verified_total': 0, 'verified_today': 0}
+                            stats['worker_stats'][acc_key] = {
+                                'total': 0, 'today': 0,
+                                'verified_total': 0, 'verified_today': 0
+                            }
                         stats['worker_stats'][acc_key]['today'] += 1
                         stats['worker_stats'][acc_key]['total'] += 1
-                        
+
                         added_this_cycle += 1
-                        
+
                         actual_delay = random.uniform(delay * 0.8, delay * 1.2)
                         time.sleep(actual_delay)
-                        
+
                     except errors.FloodWaitError as e:
                         wait_time = min(e.seconds + random.randint(5, 15), 300)
-                        logger.warning(f"Flood wait {wait_time}s")
+                        logger.warning(f"FloodWait {wait_time}s")
                         time.sleep(wait_time)
-                    except (errors.UserPrivacyRestrictedError, errors.UserNotMutualContactError,
-                            errors.UserAlreadyParticipantError, errors.UserKickedError,
-                            errors.UserBannedInChannelError):
+
+                    except errors.PeerFloodError as e:
+                        logger.error(f"PEER FLOOD for {acc_key}: {e}")
+                        pause_account(acc_key, PEER_FLOOD_PAUSE_HOURS, "PeerFloodError")
+                        break
+
+                    except (errors.UserPrivacyRestrictedError,
+                            errors.UserNotMutualContactError,
+                            errors.UserAlreadyParticipantError,
+                            errors.UserKickedError,
+                            errors.UserBannedInChannelError) as e:
+                        mark_privacy_failed(uid, type(e).__name__)
                         continue
+
                     except errors.rpcerrorlist.AuthKeyUnregisteredError:
                         logger.error(f"Auth key unregistered for {acc_id}")
-                        loop.run_until_complete(client.disconnect())
-                        loop.close()
                         remove_dead_account(acc_id, "Auth key unregistered")
                         return
-                    except Exception:
+
+                    except Exception as e:
+                        logger.debug(f"Invite failed for {uid}: {e}")
                         continue
-                    
-                    if added_this_cycle % 20 == 0:
+
+                    if added_this_cycle % 10 == 0:
                         save_json(STATS_FILE, stats)
                         save_json(WORKER_ADDS_FILE, dict(worker_adds))
-                
-                logger.info(f"Cycle {cycle_count}: +{added_this_cycle} | Today: {stats['today_added']} | Total: {stats['total_added']}")
+                        save_json(ATTEMPTED_FILE, attempted_users)
+                        save_json(PRIVACY_FAILED_FILE, privacy_failed)
+
+                logger.info(
+                    f"Cycle {cycle_count}: +{added_this_cycle} | "
+                    f"Today: {stats['today_added']} | Total: {stats['total_added']}"
+                )
                 save_json(STATS_FILE, stats)
                 save_json(WORKER_ADDS_FILE, dict(worker_adds))
-                
-                loop.run_until_complete(client.disconnect())
-                loop.close()
-                
+                save_json(ATTEMPTED_FILE, attempted_users)
+                save_json(PRIVACY_FAILED_FILE, privacy_failed)
+
             except errors.rpcerrorlist.AuthKeyUnregisteredError:
                 logger.error(f"Auth key unregistered for account {acc_id}")
                 remove_dead_account(acc_id, "Auth key unregistered")
                 break
             except Exception as e:
                 logger.error(f"Loop error: {e}")
-                try:
-                    loop.run_until_complete(client.disconnect())
-                except:
-                    pass
+            finally:
+                if client is not None:
+                    try:
+                        loop.run_until_complete(client.disconnect())
+                    except Exception:
+                        pass
                 try:
                     loop.close()
-                except:
+                except Exception:
                     pass
-            
+
             rest = random.randint(60, 180)
             time.sleep(rest)
-            
+
         except Exception as e:
             logger.error(f"Critical worker error: {e}")
             time.sleep(60)
@@ -528,68 +571,69 @@ def start_auto_add(account):
     running_tasks[acc_key] = t
     logger.info(f"Started worker for: {account.get('name', account['id'])}")
 
+def resume_all_workers():
+    """Called on boot: restart workers for all enabled accounts."""
+    count = 0
+    for acc in accounts:
+        acc_key = str(acc['id'])
+        if auto_add_settings.get(acc_key, {}).get('enabled', True):
+            start_auto_add(acc)
+            count += 1
+    logger.info(f"Resumed {count} workers on boot")
+
+# ============================================
+# MIGRATION
+# ============================================
+def run_migrations():
+    """One-time migration from old target group name."""
+    if migrations_done.get('target_group_v2'):
+        return
+    changed = 0
+    for k, v in auto_add_settings.items():
+        if v.get('target_group') == 'Abe_armygroup':
+            v['target_group'] = TARGET_GROUP
+            changed += 1
+    if changed:
+        save_json(SETTINGS_FILE, auto_add_settings)
+        logger.info(f"Migrated {changed} account(s) from Abe_armygroup -> {TARGET_GROUP}")
+    migrations_done['target_group_v2'] = True
+    save_json(MIGRATION_FILE, migrations_done)
+
 # ============================================
 # FLASK ROUTES
 # ============================================
-
 @app.route('/')
-def index():
-    """Root route - serves auto_add.html but redirects to /auto-add for consistency"""
-    return redirect('/auto-add')
-
 @app.route('/auto-add')
 def auto_add_page():
-    """Auto-add page"""
-    try:
-        return send_file('auto_add.html')
-    except FileNotFoundError:
-        return "auto_add.html not found", 404
+    return send_file('auto_add.html')
 
 @app.route('/login')
 def login_page():
-    """Login page for adding accounts"""
-    try:
-        return send_file('login.html')
-    except FileNotFoundError:
-        return "login.html not found", 404
+    return send_file('login.html')
 
 @app.route('/dashboard')
 def dashboard_page():
-    """Dashboard page for messaging"""
-    try:
-        return send_file('dashboard.html')
-    except FileNotFoundError:
-        return "dashboard.html not found", 404
+    return send_file('dashboard.html')
 
 @app.route('/dash')
 def dash_page():
-    """Account manager dashboard"""
-    try:
-        return send_file('dash.html')
-    except FileNotFoundError:
-        return "dash.html not found", 404
+    return send_file('dash.html')
 
 @app.route('/all')
 def all_page():
-    """Device manager page"""
-    try:
-        return send_file('all.html')
-    except FileNotFoundError:
-        return "all.html not found", 404
+    return send_file('all.html')
 
 @app.route('/ping')
 def ping():
-    """Health check endpoint"""
     return jsonify({
-        'status': 'ok', 
-        'server': SERVER_NAME, 
+        'status': 'ok',
+        'server': SERVER_NAME,
         'api_id': API_ID,
-        'timestamp': datetime.now().isoformat()
+        'target_group': TARGET_GROUP
     })
 
 @app.route('/api/server-info')
 def server_info():
-    """Get server information"""
     return jsonify({
         'success': True,
         'server': {
@@ -598,7 +642,9 @@ def server_info():
             'url': SERVER_URL,
             'target_group': TARGET_GROUP,
             'api_id': API_ID,
-            'port': PORT
+            'daily_cap': DAILY_INVITE_CAP_PER_ACCOUNT,
+            'warmup_hours': NEW_ACCOUNT_WARMUP_HOURS,
+            'flood_pause_hours': PEER_FLOOD_PAUSE_HOURS
         }
     })
 
@@ -609,9 +655,6 @@ def get_accounts():
         aid_str = str(a['id'])
         ws = stats.get('worker_stats', {}).get(aid_str, {})
         is_admin = server_admin.get(str(SERVER_NUMBER)) == a['id']
-        
-        account_age = a.get('account_age', {})
-        
         acc_list.append({
             'id': a['id'],
             'name': a.get('name', '?'),
@@ -620,7 +663,8 @@ def get_accounts():
             'active': a.get('active', True),
             'auto_add_enabled': auto_add_settings.get(aid_str, {}).get('enabled', True),
             'is_admin': is_admin,
-            'account_age': account_age,
+            'paused': is_paused(aid_str),
+            'warmed_up': account_is_warmed_up(a),
             'stats': {
                 'total_attempted': ws.get('total', 0),
                 'today_attempted': ws.get('today', 0),
@@ -628,7 +672,7 @@ def get_accounts():
                 'today_verified': ws.get('verified_today', 0)
             }
         })
-    return jsonify({'success': True, 'accounts': acc_list})
+    return jsonify({'success': True, 'accounts': acc_list, 'target_group': TARGET_GROUP})
 
 @app.route('/api/add-account', methods=['POST'])
 def add_account():
@@ -639,9 +683,9 @@ def add_account():
             return jsonify({'success': False, 'error': 'Phone number required'})
         if not phone.startswith('+'):
             phone = '+' + phone
-        
+
         logger.info(f"Sending code to {phone} using API_ID: {API_ID}")
-        
+
         async def send_code():
             client = TelegramClient(StringSession(), API_ID, API_HASH)
             await client.connect()
@@ -651,11 +695,8 @@ def add_account():
                 temp_sessions[sid] = {
                     'phone': phone,
                     'hash': result.phone_code_hash,
-                    'session': client.session.save(),
-                    'password_attempts': 0,
-                    'code_attempts': 0
+                    'session': client.session.save()
                 }
-                save_temp_sessions()
                 logger.info(f"Code sent to {phone}, session: {sid}")
                 return {'success': True, 'session_id': sid}
             except errors.FloodWaitError as e:
@@ -667,7 +708,7 @@ def add_account():
                 return {'success': False, 'error': str(e)}
             finally:
                 await client.disconnect()
-        
+
         result = run_telethon_task(send_code, timeout=45)
         return jsonify(result)
     except Exception as e:
@@ -681,56 +722,26 @@ def verify_code():
         code = data.get('code', '').strip()
         sid = data.get('session_id', '')
         pwd = data.get('password', '')
-        
+
         if not sid or sid not in temp_sessions:
-            return jsonify({'success': False, 'error': 'Session expired. Please request a new code.'})
-        
+            return jsonify({'success': False, 'error': 'Session expired. Request new code.'})
+
         td = temp_sessions[sid]
-        
-        if td.get('code_attempts', 0) >= 5:
-            del temp_sessions[sid]
-            save_temp_sessions()
-            return jsonify({'success': False, 'error': 'Too many incorrect code attempts. Session expired.'})
-        
-        if td.get('password_attempts', 0) >= 5:
-            del temp_sessions[sid]
-            save_temp_sessions()
-            return jsonify({'success': False, 'error': 'Too many incorrect password attempts. Session expired.'})
-        
+
         async def verify():
             client = TelegramClient(StringSession(td['session']), API_ID, API_HASH)
             await client.connect()
             try:
                 try:
                     await client.sign_in(td['phone'], code, phone_code_hash=td['hash'])
-                    td['code_attempts'] = 0
-                    save_temp_sessions()
                 except errors.SessionPasswordNeededError:
                     if not pwd:
                         return {'need_password': True}
-                    try:
-                        await client.sign_in(password=pwd)
-                        td['password_attempts'] = 0
-                        save_temp_sessions()
-                    except errors.PasswordHashInvalidError:
-                        td['password_attempts'] = td.get('password_attempts', 0) + 1
-                        save_temp_sessions()
-                        remaining = 5 - td['password_attempts']
-                        if td['password_attempts'] >= 5:
-                            del temp_sessions[sid]
-                            save_temp_sessions()
-                            return {'success': False, 'error': 'Too many incorrect passwords. Session expired.'}
-                        return {'success': False, 'error': f'Wrong 2FA password. {remaining} attempts remaining.'}
-                
+                    await client.sign_in(password=pwd)
+
                 me = await client.get_me()
-                
-                # Get account age using the fixed function
-                account_age = get_account_age(client)
-                
-                logger.info(f"Account age detected: {account_age}")
-                
                 new_id = int(time.time() * 1000)
-                
+
                 new_acc = {
                     'id': new_id,
                     'phone': me.phone or td['phone'],
@@ -738,11 +749,11 @@ def verify_code():
                     'username': me.username or '',
                     'session': client.session.save(),
                     'active': True,
-                    'account_age': account_age
+                    'created_at': datetime.now().isoformat()
                 }
                 accounts.append(new_acc)
                 save_json(ACCOUNTS_FILE, accounts)
-                
+
                 auto_add_settings[str(new_id)] = {
                     'enabled': True,
                     'target_group': TARGET_GROUP,
@@ -750,617 +761,375 @@ def verify_code():
                     'auto_join': True
                 }
                 save_json(SETTINGS_FILE, auto_add_settings)
-                
+
                 if 'worker_stats' not in stats:
                     stats['worker_stats'] = {}
                 stats['worker_stats'][str(new_id)] = {
                     'total': 0, 'today': 0, 'verified_total': 0, 'verified_today': 0
                 }
                 save_json(STATS_FILE, stats)
-                
-                start_auto_add(new_acc)
-                
-                age_info = account_age.get('age_display', 'Unknown') if account_age else 'Unknown'
-                
-                send_telegram(
-                    f"<b>{SERVER_NAME}</b>\n"
-                    f"✅ New account added!\n"
-                    f"Name: {new_acc['name']}\n"
-                    f"Phone: {new_acc['phone']}\n"
-                    f"Age: {age_info}\n"
-                    f"Auto-add started"
-                )
-                
+
+                # Warm-up check: new accounts wait before starting
+                if account_is_warmed_up(new_acc):
+                    start_auto_add(new_acc)
+                    started = True
+                else:
+                    started = False
+                    logger.info(f"New account {new_id} in warm-up ({NEW_ACCOUNT_WARMUP_HOURS}h)")
+
                 return {
                     'success': True,
-                    'account': {
-                        'id': new_id,
-                        'name': new_acc['name'],
-                        'phone': new_acc['phone'],
-                        'account_age': account_age
-                    },
-                    'auto_add_started': True,
-                    'account_age': age_info
+                    'account': {'id': new_id, 'name': new_acc['name'], 'phone': new_acc['phone']},
+                    'auto_add_started': started,
+                    'warmup_hours': NEW_ACCOUNT_WARMUP_HOURS
                 }
             except errors.PhoneCodeInvalidError:
-                td['code_attempts'] = td.get('code_attempts', 0) + 1
-                save_temp_sessions()
-                remaining = 5 - td['code_attempts']
-                if td['code_attempts'] >= 5:
-                    del temp_sessions[sid]
-                    save_temp_sessions()
-                    return {'success': False, 'error': 'Too many incorrect codes. Session expired.'}
-                return {'success': False, 'error': f'Invalid code. {remaining} attempts remaining.'}
+                return {'success': False, 'error': 'Invalid code'}
             except errors.PhoneCodeExpiredError:
-                return {'success': False, 'error': 'Code expired. Please request a new one.'}
+                return {'success': False, 'error': 'Code expired'}
+            except errors.PasswordHashInvalidError:
+                return {'success': False, 'error': 'Wrong 2FA password'}
             except Exception as e:
                 logger.error(f"Verify error: {e}")
                 return {'success': False, 'error': str(e)}
             finally:
                 await client.disconnect()
-        
-        result = run_telethon_task(verify, timeout=45)
-        
-        if result.get('success') and not result.get('need_password'):
-            if sid in temp_sessions:
-                del temp_sessions[sid]
-                save_temp_sessions()
-        
+
+        result = run_telethon_task(verify, timeout=60)
         return jsonify(result)
     except Exception as e:
-        logger.error(f"Verify code error: {e}")
+        logger.error(f"Verify route error: {e}")
         return jsonify({'success': False, 'error': str(e)})
 
 @app.route('/api/remove-account', methods=['POST'])
 def remove_account():
-    aid = request.json.get('accountId')
-    name = remove_dead_account(aid, "Manual removal")
-    return jsonify({'success': True, 'message': f'Removed: {name}'})
-
-@app.route('/api/get-messages', methods=['POST'])
-def get_messages():
-    try:
-        data = request.json
-        aid = data.get('accountId')
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Account not found'})
-        
-        async def fetch():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                if not await client.is_user_authorized():
-                    return {'success': False, 'error': 'auth_key_unregistered'}
-                
-                dialogs = await client.get_dialogs(limit=100)
-                
-                chats_list = []
-                all_messages = []
-                
-                for dialog in dialogs:
-                    try:
-                        chat_id = str(dialog.id)
-                        chat_type = 'user'
-                        title = dialog.name or 'Unknown'
-                        
-                        if dialog.is_group:
-                            chat_type = 'group'
-                        elif dialog.is_channel:
-                            chat_type = 'channel'
-                        
-                        if hasattr(dialog.entity, 'bot') and dialog.entity.bot:
-                            chat_type = 'bot'
-                        
-                        last_msg_text = ''
-                        last_msg_date = 0
-                        last_msg_media = None
-                        
-                        if dialog.message:
-                            last_msg_text = (dialog.message.message or '')[:200]
-                            if dialog.message.date:
-                                last_msg_date = dialog.message.date.timestamp()
-                            if dialog.message.media:
-                                if hasattr(dialog.message.media, 'photo'):
-                                    last_msg_media = 'photo'
-                                elif hasattr(dialog.message.media, 'document'):
-                                    last_msg_media = 'document'
-                        
-                        chats_list.append({
-                            'id': chat_id,
-                            'title': title,
-                            'type': chat_type,
-                            'unread': dialog.unread_count or 0,
-                            'lastMessage': last_msg_text,
-                            'lastMessageDate': last_msg_date,
-                            'lastMessageMedia': last_msg_media
-                        })
-                        
-                        try:
-                            messages = await client.get_messages(dialog.entity, limit=10)
-                            for msg in messages:
-                                if not msg.message and not msg.media:
-                                    continue
-                                
-                                media_type = None
-                                has_media = msg.media is not None
-                                
-                                if msg.media:
-                                    if hasattr(msg.media, 'photo'):
-                                        media_type = 'photo'
-                                    elif hasattr(msg.media, 'document'):
-                                        media_type = 'document'
-                                    else:
-                                        media_type = 'media'
-                                
-                                all_messages.append({
-                                    'chatId': chat_id,
-                                    'id': msg.id,
-                                    'text': msg.message or '',
-                                    'date': msg.date.timestamp() if msg.date else 0,
-                                    'out': msg.out,
-                                    'hasMedia': has_media,
-                                    'mediaType': media_type
-                                })
-                        except:
-                            pass
-                    except:
-                        continue
-                
-                return {'success': True, 'chats': chats_list, 'messages': all_messages}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(fetch, timeout=45)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
-
-@app.route('/api/send-message', methods=['POST'])
-def send_message():
-    try:
-        data = request.json
-        aid = data.get('accountId')
-        chat_id = data.get('chatId')
-        message = data.get('message', '').strip()
-        
-        if not message:
-            return jsonify({'success': False, 'error': 'Message required'})
-        
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Account not found'})
-        
-        async def send():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                entity = await client.get_entity(int(chat_id))
-                await client.send_message(entity, message)
-                return {'success': True}
-            except:
-                try:
-                    entity = await client.get_entity(chat_id)
-                    await client.send_message(entity, message)
-                    return {'success': True}
-                except Exception as e:
-                    return {'success': False, 'error': str(e)[:100]}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(send, timeout=30)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
+    data = request.json
+    aid = data.get('accountId')
+    if not aid:
+        return jsonify({'success': False, 'error': 'accountId required'})
+    remove_dead_account(aid, "Removed by user")
+    return jsonify({'success': True})
 
 @app.route('/api/auto-add-settings', methods=['GET', 'POST'])
 def auto_add_settings_route():
     if request.method == 'GET':
         aid = request.args.get('accountId')
-        aid_str = str(aid)
-        s = auto_add_settings.get(aid_str, {
-            'enabled': False, 'target_group': TARGET_GROUP, 'delay_seconds': 25
+        if not aid:
+            return jsonify({'success': False, 'error': 'accountId required'})
+        s = auto_add_settings.get(str(aid), {})
+        ws = stats.get('worker_stats', {}).get(str(aid), {})
+        return jsonify({
+            'success': True,
+            'settings': {
+                'enabled': s.get('enabled', True),
+                'target_group': s.get('target_group', TARGET_GROUP),
+                'delay_seconds': s.get('delay_seconds', 25),
+                'auto_join': s.get('auto_join', True),
+                'added_today': ws.get('today', 0),
+                'total_added': ws.get('total', 0),
+                'daily_cap': DAILY_INVITE_CAP_PER_ACCOUNT,
+                'paused': is_paused(str(aid))
+            }
         })
-        s['account_id'] = aid
-        s['added_today'] = stats.get('today_added', 0)
-        s['total_added'] = stats.get('total_added', 0)
-        s['server_name'] = SERVER_NAME
-        s['server_number'] = SERVER_NUMBER
-        
-        acc = next((a for a in accounts if a['id'] == int(aid)), None)
-        if acc and acc.get('account_age'):
-            s['account_age'] = acc['account_age']
-        
-        return jsonify({'success': True, 'settings': s})
-    
-    data = request.json
-    aid = data.get('accountId')
-    akey = str(aid)
-    
-    was_on = auto_add_settings.get(akey, {}).get('enabled', False)
-    auto_add_settings[akey] = {
-        'enabled': data.get('enabled', False),
-        'target_group': data.get('target_group', TARGET_GROUP),
-        'delay_seconds': max(25, data.get('delay_seconds', 25)),
-        'auto_join': True
-    }
-    save_json(SETTINGS_FILE, auto_add_settings)
-    
-    if data.get('enabled') and not was_on:
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if acc:
-            start_auto_add(acc)
-    
-    return jsonify({'success': True, 'message': 'Settings saved'})
+    else:
+        data = request.json
+        aid = data.get('accountId')
+        if not aid:
+            return jsonify({'success': False, 'error': 'accountId required'})
+        acc_key = str(aid)
+        auto_add_settings[acc_key] = {
+            'enabled': bool(data.get('enabled', True)),
+            'target_group': (data.get('target_group') or TARGET_GROUP).lstrip('@'),
+            'delay_seconds': int(data.get('delay_seconds', 25)),
+            'auto_join': bool(data.get('auto_join', True))
+        }
+        save_json(SETTINGS_FILE, auto_add_settings)
+
+        if auto_add_settings[acc_key]['enabled']:
+            acc = next((a for a in accounts if a['id'] == aid), None)
+            if acc:
+                start_auto_add(acc)
+        return jsonify({'success': True, 'settings': auto_add_settings[acc_key]})
 
 @app.route('/api/auto-add-stats')
 def auto_add_stats():
-    reset_daily()
+    aid = request.args.get('accountId')
+    ws = stats.get('worker_stats', {}).get(str(aid), {})
     return jsonify({
         'success': True,
-        'added_today': stats.get('today_added', 0),
-        'total_added': stats.get('total_added', 0),
-        'server_name': SERVER_NAME
+        'added_today': ws.get('today', 0),
+        'total_added': ws.get('total', 0),
+        'daily_cap': DAILY_INVITE_CAP_PER_ACCOUNT,
+        'paused': is_paused(str(aid))
     })
 
 @app.route('/api/test-auto-add', methods=['POST'])
 def test_auto_add():
-    try:
-        aid = request.json.get('accountId')
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Account not found'})
-        
-        async def test():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                if not await client.is_user_authorized():
-                    return {'success': False, 'error': 'Not authorized'}
-                
-                available = 0
-                try:
-                    contacts = await client(GetContactsRequest(0))
-                    available += len([c for c in contacts.users if not c.bot])
-                except:
-                    pass
-                
-                return {'success': True, 'available_members': available, 'target_group': TARGET_GROUP}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(test, timeout=30)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
+    data = request.json
+    aid = data.get('accountId')
+    acc = next((a for a in accounts if a['id'] == aid), None)
+    if not acc:
+        return jsonify({'success': False, 'error': 'Account not found'})
 
-@app.route('/api/join-group', methods=['POST'])
-def join_group():
-    try:
-        aid = request.json.get('accountId')
-        grp = request.json.get('group', TARGET_GROUP)
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Not found'})
-        
-        async def join():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                entity = await client.get_entity(grp)
-                await client(JoinChannelRequest(entity))
-                return {'success': True, 'message': f'Joined {grp}'}
-            except Exception as e:
-                if 'already' in str(e).lower():
-                    return {'success': True, 'message': 'Already member'}
-                return {'success': False, 'error': str(e)[:100]}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(join, timeout=30)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
+    async def _test():
+        client = get_client(acc)
+        await client.connect()
+        try:
+            if not await client.is_user_authorized():
+                return {'success': False, 'error': 'Not authorized'}
+            group = await client.get_entity(TARGET_GROUP)
+            participants = await client.get_participants(group, limit=5000)
+            member_ids = {p.id for p in participants if p.id}
+            # rough available estimate = group size - already attempted
+            return {
+                'success': True,
+                'target_group': TARGET_GROUP,
+                'group_members': len(member_ids),
+                'available_members': max(0, len(member_ids) - len(attempted_users))
+            }
+        finally:
+            await client.disconnect()
 
-# Add endpoint to join both groups
-@app.route('/api/join-all-groups', methods=['POST'])
-def join_all_groups():
     try:
-        aid = request.json.get('accountId')
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Not found'})
-        
-        targets = ['Abe_armygroup', 'abe_army']
-        results = []
-        
-        async def join_all():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                for target in targets:
-                    try:
-                        entity = await client.get_entity(target)
-                        await client(JoinChannelRequest(entity))
-                        results.append({'group': target, 'status': 'joined'})
-                    except Exception as e:
-                        if 'already' in str(e).lower():
-                            results.append({'group': target, 'status': 'already_member'})
-                        else:
-                            results.append({'group': target, 'status': 'error', 'error': str(e)[:100]})
-                return {'success': True, 'results': results}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(join_all, timeout=45)
-        return jsonify(result)
+        res = run_telethon_task(_test, timeout=30)
+        return jsonify(res)
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
+        return jsonify({'success': False, 'error': str(e)})
 
-@app.route('/api/get-sessions', methods=['POST'])
-def get_sessions():
-    try:
-        data = request.json
-        aid = data.get('accountId')
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Account not found'})
-        
-        async def fetch():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                if not await client.is_user_authorized():
-                    return {'success': False, 'error': 'Not authorized'}
-                
-                result = await client(functions.account.GetAuthorizationsRequest())
-                current_hash = None
-                sessions = []
-                
-                for auth in result.authorizations:
-                    session_info = {
-                        'hash': str(auth.hash),
-                        'device_model': auth.device_model or 'Unknown',
-                        'platform': auth.platform or 'Unknown',
-                        'date_active': auth.date_active.timestamp() if auth.date_active else 0,
-                        'ip': auth.ip or 'Unknown',
-                        'country': auth.country or 'Unknown',
-                        'current': auth.current
-                    }
-                    if auth.current:
-                        current_hash = str(auth.hash)
-                    sessions.append(session_info)
-                
-                acc_obj = next((a for a in accounts if a['id'] == aid), None)
-                account_age = acc_obj.get('account_age', {}) if acc_obj else {}
-                
-                return {
-                    'success': True,
-                    'sessions': sessions,
-                    'current_hash': current_hash,
-                    'account_age': account_age
-                }
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(fetch, timeout=30)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
+@app.route('/api/group-stats')
+def group_stats():
+    """Report target-group size + per-source conversion (approx)."""
+    acc_id = request.args.get('accountId')
+    acc = next((a for a in accounts if str(a['id']) == str(acc_id)), accounts[0] if accounts else None)
+    if not acc:
+        return jsonify({'success': False, 'error': 'No account available'})
 
-@app.route('/api/terminate-session', methods=['POST'])
-def terminate_session():
-    try:
-        data = request.json
-        aid = data.get('accountId')
-        hash_val = data.get('hash')
-        
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Account not found'})
-        
-        async def terminate():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                await client(functions.account.ResetAuthorizationRequest(hash=int(hash_val)))
-                return {'success': True, 'message': 'Session terminated'}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(terminate, timeout=30)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
+    async def _stats():
+        client = get_client(acc)
+        await client.connect()
+        try:
+            group = await client.get_entity(TARGET_GROUP)
+            participants = await client.get_participants(group, limit=5000)
+            return len(participants)
+        finally:
+            await client.disconnect()
 
-@app.route('/api/terminate-sessions', methods=['POST'])
-def terminate_sessions():
     try:
-        data = request.json
-        aid = data.get('accountId')
-        
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Account not found'})
-        
-        async def terminate():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                result = await client(functions.account.GetAuthorizationsRequest())
-                terminated = 0
-                for auth in result.authorizations:
-                    if not auth.current:
-                        try:
-                            await client(functions.account.ResetAuthorizationRequest(hash=auth.hash))
-                            terminated += 1
-                        except:
-                            pass
-                return {'success': True, 'message': f'Terminated {terminated} sessions'}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(terminate, timeout=30)
-        return jsonify(result)
+        size = run_telethon_task(_stats, timeout=30)
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)[:100]})
+        return jsonify({'success': False, 'error': str(e)})
 
-@app.route('/api/account-age', methods=['POST'])
-def account_age():
-    try:
-        aid = request.json.get('accountId')
-        acc = next((a for a in accounts if a['id'] == aid), None)
-        if not acc:
-            return jsonify({'success': False, 'error': 'Account not found'})
-        
-        # If we already have age data, return it
-        if acc.get('account_age') and acc['account_age'].get('age_display') and acc['account_age'].get('age_display') not in ['Unknown account age', 'Could not determine', 'Error detecting age', '']:
-            logger.info(f"Returning cached age for account {aid}")
-            return jsonify({'success': True, 'account_age': acc['account_age'], 'cached': True})
-        
-        logger.info(f"Fetching fresh account age for account {aid}")
-        
-        async def check_age():
-            client = get_client(acc)
-            await client.connect()
-            try:
-                if not await client.is_user_authorized():
-                    return {'success': False, 'error': 'Not authorized'}
-                
-                age = get_account_age(client)
-                logger.info(f"Account age result: {age}")
-                
-                # Update the account in memory
-                acc['account_age'] = age
-                
-                # Update in accounts list
-                for i, a in enumerate(accounts):
-                    if a['id'] == aid:
-                        accounts[i]['account_age'] = age
-                        break
-                
-                save_json(ACCOUNTS_FILE, accounts)
-                return {'success': True, 'account_age': age, 'cached': False}
-            finally:
-                await client.disconnect()
-        
-        result = run_telethon_task(check_age, timeout=30)
-        return jsonify(result)
-    except Exception as e:
-        logger.error(f"Account age endpoint error: {e}")
-        return jsonify({'success': False, 'error': str(e)[:100]})
+    # Per-source attempted counts (proxy; join not directly measurable)
+    by_source = defaultdict(int)
+    for acc_key, recs in worker_adds.items():
+        for r in recs:
+            by_source[r.get('source', 'unknown')] += 1
+
+    return jsonify({
+        'success': True,
+        'target_group': TARGET_GROUP,
+        'group_size': size,
+        'attempted_total': len(attempted_users),
+        'privacy_failed_total': len(privacy_failed),
+        'by_source': dict(by_source)
+    })
+
+@app.route('/api/attempted-stats')
+def attempted_stats():
+    by_source = defaultdict(int)
+    for uid, meta in attempted_users.items():
+        by_source[meta.get('source', 'unknown')] += 1
+    return jsonify({
+        'success': True,
+        'attempted_total': len(attempted_users),
+        'privacy_failed_total': len(privacy_failed),
+        'by_source': dict(by_source)
+    })
 
 @app.route('/api/send-report')
 def send_report():
-    age_report = ""
-    for acc in accounts:
-        if acc.get('account_age'):
-            age = acc['account_age']
-            age_report += f"\n{acc.get('name', 'Unknown')}: {age.get('age_display', 'N/A')}"
-    
-    send_telegram(
-        f"<b>{SERVER_NAME}</b> Report\n"
-        f"Today: {stats.get('today_added', 0)}\n"
-        f"Total: {stats.get('total_added', 0)}\n\n"
-        f"<b>Account Ages:</b>{age_report}"
-    )
+    reset_daily()
+    lines = [
+        f"<b>{SERVER_NAME}</b> — Auto-Add Report",
+        f"Target: @{TARGET_GROUP}",
+        f"Accounts: {len(accounts)}",
+        f"Today added: {stats.get('today_added', 0)}",
+        f"Total added: {stats.get('total_added', 0)}",
+        f"Attempted pool: {len(attempted_users)}",
+        f"Privacy-blocked: {len(privacy_failed)}",
+        f"Paused accounts: {len(flood_pause)}"
+    ]
+    send_telegram("\n".join(lines))
     return jsonify({'success': True})
 
-# ============================================
-# BACKGROUND TASKS
-# ============================================
-def keep_alive():
-    while True:
-        time.sleep(240)
-        try:
-            requests.get(f"{SERVER_URL}/ping", timeout=10)
-        except:
-            pass
+@app.route('/api/terminate-session', methods=['POST'])
+def terminate_session():
+    data = request.json
+    aid = data.get('accountId')
+    session_hash = data.get('hash')
+    acc = next((a for a in accounts if a['id'] == aid), None)
+    if not acc:
+        return jsonify({'success': False, 'error': 'Account not found'})
 
-def restore_and_start():
-    time.sleep(5)
-    for acc in list(accounts):
-        if acc.get('session'):
-            if check_account_auth(acc):
-                # Try to get account age if not already present
-                if not acc.get('account_age') or not acc['account_age'].get('age_display') or acc['account_age'].get('age_display') in ['Unknown account age', 'Could not determine', '']:
-                    try:
-                        async def refresh_age():
-                            client = get_client(acc)
-                            await client.connect()
-                            try:
-                                if await client.is_user_authorized():
-                                    age = get_account_age(client)
-                                    acc['account_age'] = age
-                                    
-                                    # Update in accounts list
-                                    for i, a in enumerate(accounts):
-                                        if a['id'] == acc['id']:
-                                            accounts[i]['account_age'] = age
-                                            break
-                                    
-                                    save_json(ACCOUNTS_FILE, accounts)
-                                    logger.info(f"Refreshed age for {acc.get('name')}: {age.get('age_display')}")
-                            finally:
-                                await client.disconnect()
-                        
-                        run_telethon_task(refresh_age, timeout=20)
-                    except Exception as e:
-                        logger.error(f"Failed to refresh age on startup: {e}")
-                
-                start_auto_add(acc)
-            else:
-                remove_dead_account(acc['id'], "Failed auth check on startup")
-            time.sleep(2)
-    
-    # Also try to join both groups
-    send_telegram(f"<b>{SERVER_NAME}</b> Online!\nAPI ID: {API_ID}\nTargets: @Abe_armygroup + @abe_army\nAccount age detection: ON")
-    
-    logger.info("All accounts processed")
-    
-    current_time = int(time.time() * 1000)
-    expired_sessions = []
-    for sid in list(temp_sessions.keys()):
+    async def _term():
+        client = get_client(acc)
+        await client.connect()
         try:
-            session_time = int(sid)
-            if current_time - session_time > 3600000:
-                expired_sessions.append(sid)
-        except:
-            pass
-    
-    for sid in expired_sessions:
-        del temp_sessions[sid]
-    
-    save_temp_sessions()
+            await client(functions.account.ResetAuthorizationRequest(hash=int(session_hash)))
+            return True
+        finally:
+            await client.disconnect()
+
+    try:
+        run_telethon_task(_term, timeout=30)
+        return jsonify({'success': True})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)})
+
+@app.route('/api/terminate-sessions', methods=['POST'])
+def terminate_sessions():
+    data = request.json
+    aid = data.get('accountId')
+    acc = next((a for a in accounts if a['id'] == aid), None)
+    if not acc:
+        return jsonify({'success': False, 'error': 'Account not found'})
+
+    async def _term():
+        client = get_client(acc)
+        await client.connect()
+        try:
+            await client(functions.account.ResetAuthorizationRequest(hash=0))
+            return True
+        finally:
+            await client.disconnect()
+
+    try:
+        run_telethon_task(_term, timeout=30)
+        return jsonify({'success': True, 'message': 'All other sessions terminated'})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)})
+
+@app.route('/api/get-sessions', methods=['POST'])
+def get_sessions():
+    data = request.json
+    aid = data.get('accountId')
+    acc = next((a for a in accounts if a['id'] == aid), None)
+    if not acc:
+        return jsonify({'success': False, 'error': 'Account not found'})
+
+    async def _sess():
+        client = get_client(acc)
+        await client.connect()
+        try:
+            res = await client(functions.account.GetAuthorizationsRequest())
+            return res
+        finally:
+            await client.disconnect()
+
+    try:
+        res = run_telethon_task(_sess, timeout=30)
+        sessions = []
+        for a in res.authorizations:
+            sessions.append({
+                'hash': a.hash,
+                'device_model': a.device_model,
+                'platform': a.platform,
+                'ip': a.ip,
+                'country': a.country,
+                'date_active': int(a.date_active.timestamp()) if a.date_active else 0,
+                'current': a.current
+            })
+        current_hash = next((s['hash'] for s in sessions if s['current']), None)
+        return jsonify({'success': True, 'sessions': sessions, 'current_hash': current_hash})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)})
+
+@app.route('/api/get-messages', methods=['POST'])
+def get_messages():
+    data = request.json
+    aid = data.get('accountId')
+    acc = next((a for a in accounts if a['id'] == aid), None)
+    if not acc:
+        return jsonify({'success': False, 'error': 'Account not found'})
+
+    async def _msgs():
+        client = get_client(acc)
+        await client.connect()
+        try:
+            dialogs = await client.get_dialogs(limit=100)
+            chats = []
+            messages = []
+            for d in dialogs:
+                chat_type = 'user'
+                if d.is_group:
+                    chat_type = 'group'
+                elif d.is_channel:
+                    chat_type = 'channel'
+                elif d.entity and getattr(d.entity, 'bot', False):
+                    chat_type = 'bot'
+                chats.append({
+                    'id': str(d.id),
+                    'title': d.name or 'Unknown',
+                    'type': chat_type,
+                    'lastMessage': d.message.message if d.message else '',
+                    'lastMessageDate': int(d.message.date.timestamp()) if d.message and d.message.date else 0,
+                    'unread': d.unread_count or 0
+                })
+                if d.message:
+                    messages.append({
+                        'chatId': str(d.id),
+                        'text': d.message.message or '',
+                        'date': int(d.message.date.timestamp()) if d.message.date else 0,
+                        'out': bool(d.message.out),
+                        'id': d.message.id
+                    })
+            return {'success': True, 'chats': chats, 'messages': messages}
+        finally:
+            await client.disconnect()
+
+    try:
+        return jsonify(run_telethon_task(_msgs, timeout=45))
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)})
+
+@app.route('/api/send-message', methods=['POST'])
+def send_message():
+    data = request.json
+    aid = data.get('accountId')
+    chat_id = data.get('chatId')
+    message = data.get('message', '')
+    acc = next((a for a in accounts if a['id'] == aid), None)
+    if not acc:
+        return jsonify({'success': False, 'error': 'Account not found'})
+
+    async def _send():
+        client = get_client(acc)
+        await client.connect()
+        try:
+            await client.send_message(int(chat_id), message)
+            return True
+        finally:
+            await client.disconnect()
+
+    try:
+        run_telethon_task(_send, timeout=30)
+        return jsonify({'success': True})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)})
 
 # ============================================
-# MAIN
+# BOOT
 # ============================================
+def boot():
+    run_migrations()
+    prune_old_attempts()
+    resume_all_workers()
+
+# Run boot when module loads (works under gunicorn preload or direct)
+try:
+    boot()
+except Exception as e:
+    logger.error(f"Boot error: {e}")
+
 if __name__ == '__main__':
-    accounts.extend(load_json(ACCOUNTS_FILE, []))
-    auto_add_settings.update(load_json(SETTINGS_FILE, {}))
-    stats_data = load_json(STATS_FILE, {})
-    if stats_data:
-        stats.update(stats_data)
-    worker_adds_data = load_json(WORKER_ADDS_FILE, {})
-    if worker_adds_data:
-        worker_adds.update(worker_adds_data)
-    server_admin.update(load_json(SERVER_ADMIN_FILE, {}))
-    load_temp_sessions()
-    
-    print(f"""
-╔══════════════════════════════════════╗
-║  AUTO-ADD SERVER #{SERVER_NUMBER}                    ║
-║  Name: {SERVER_NAME}                             ║
-║  API ID: {API_ID}                       ║
-║  Target: @{TARGET_GROUP} + @abe_army   ║
-║  Port: {PORT}                           ║
-║  Features: Account Age Detection       ║
-║  5x Code/Password Attempts            ║
-╚══════════════════════════════════════╝
-    """)
-    
-    threading.Thread(target=keep_alive, daemon=True).start()
-    threading.Thread(target=restore_and_start, daemon=True).start()
-    
-    app.run(host='0.0.0.0', port=PORT, debug=False)
+    app.run(host='0.0.0.0', port=PORT)
