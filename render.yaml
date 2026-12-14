@@ -5,7 +5,7 @@ services:
     region: oregon
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn server:app --workers=1 --threads=2 --timeout=120 --bind=0.0.0.0:$PORT
+    startCommand: gunicorn server:app --workers=1 --threads=2 --timeout=120 --graceful-timeout=30 --bind=0.0.0.0:$PORT
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
@@ -13,5 +13,18 @@ services:
         value: 10000
       - key: GITHUB_TOKEN
         sync: false
+
+      # ----- growth / precision tuning (optional overrides) -----
+      - key: DAILY_INVITE_CAP
+        value: "40"
+      - key: WARMUP_HOURS
+        value: "24"
+      - key: FLOOD_PAUSE_HOURS
+        value: "24"
+      - key: MAX_PER_CYCLE
+        value: "500"
+      - key: SOURCE_LIMIT
+        value: "300"
+
     healthCheckPath: /ping
     autoDeploy: true
