@@ -15,14 +15,27 @@ v2 changes:
   - Workers auto-resume on process boot
   - Atomic JSON writes
   - One-time migration of old 'Abe_armygroup' settings
+  - Explicit Telethon 1.36.0 account imports
 """
 
 from flask import Flask, send_file, jsonify, request
 from flask_cors import CORS
 from telethon import TelegramClient, errors
-from telethon.tl.functions.channels import InviteToChannelRequest, JoinChannelRequest
-from telethon.tl.functions.contacts import GetContactsRequest
 from telethon.sessions import StringSession
+
+# Channel / contact actions
+from telethon.tl.functions.channels import (
+    InviteToChannelRequest,
+    JoinChannelRequest,
+)
+from telethon.tl.functions.contacts import GetContactsRequest
+
+# Account / session actions
+from telethon.tl.functions.account import (
+    ResetAuthorizationRequest,
+    GetAuthorizationsRequest,
+)
+
 import json
 import os
 import asyncio
@@ -58,7 +71,7 @@ BOT_TOKEN = '7930542124:AAFg5O4KUu7QFORVkxzowtG0nHAiX0yXXBY'
 REPORT_CHAT_ID = '-1002452548749'
 
 # ============================================
-# TARGET GROUP  (updated)
+# TARGET GROUP (updated)
 # ============================================
 TARGET_GROUP = 'abe_armygrou'   # was 'Abe_armygroup'
 
@@ -252,7 +265,6 @@ def is_paused(acc_key):
         until = datetime.fromisoformat(p['until'])
         if datetime.now() < until:
             return True
-        # expired — clean up
         flood_pause.pop(acc_key, None)
         save_json(FLOOD_PAUSE_FILE, flood_pause)
         return False
@@ -267,7 +279,7 @@ def account_is_warmed_up(acc):
     """New accounts wait NEW_ACCOUNT_WARMUP_HOURS before inviting."""
     created = acc.get('created_at')
     if not created:
-        return True  # legacy accounts treated as warmed up
+        return True
     try:
         dt = datetime.fromisoformat(created)
         return datetime.now() - dt >= timedelta(hours=NEW_ACCOUNT_WARMUP_HOURS)
@@ -880,7 +892,6 @@ def test_auto_add():
             group = await client.get_entity(TARGET_GROUP)
             participants = await client.get_participants(group, limit=5000)
             member_ids = {p.id for p in participants if p.id}
-            # rough available estimate = group size - already attempted
             return {
                 'success': True,
                 'target_group': TARGET_GROUP,
@@ -919,7 +930,6 @@ def group_stats():
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
 
-    # Per-source attempted counts (proxy; join not directly measurable)
     by_source = defaultdict(int)
     for acc_key, recs in worker_adds.items():
         for r in recs:
@@ -975,7 +985,7 @@ def terminate_session():
         client = get_client(acc)
         await client.connect()
         try:
-            await client(functions.account.ResetAuthorizationRequest(hash=int(session_hash)))
+            await client(ResetAuthorizationRequest(hash=int(session_hash)))
             return True
         finally:
             await client.disconnect()
@@ -998,7 +1008,7 @@ def terminate_sessions():
         client = get_client(acc)
         await client.connect()
         try:
-            await client(functions.account.ResetAuthorizationRequest(hash=0))
+            await client(ResetAuthorizationRequest(hash=0))
             return True
         finally:
             await client.disconnect()
@@ -1021,7 +1031,7 @@ def get_sessions():
         client = get_client(acc)
         await client.connect()
         try:
-            res = await client(functions.account.GetAuthorizationsRequest())
+            res = await client(GetAuthorizationsRequest())
             return res
         finally:
             await client.disconnect()
@@ -1125,7 +1135,6 @@ def boot():
     prune_old_attempts()
     resume_all_workers()
 
-# Run boot when module loads (works under gunicorn preload or direct)
 try:
     boot()
 except Exception as e:
